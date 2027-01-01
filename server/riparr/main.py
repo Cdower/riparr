@@ -451,6 +451,12 @@ DISC_NAMES = {"uhd": ("4K UHD disc", "4K UHD discs"),
 DISC_ORDER = ("uhd", "bluray", "dvd")
 
 
+def _goes_direct(kind="movie"):
+    """What rip.use_direct answers, through the probe that a dead NAS can't hold up."""
+    return (db.get("transfer_mode") == "direct"
+            and bool(P.library_probe(db.destination(kind)[0])["mounted"]))
+
+
 def _capacity(free_bytes, direct=None):
     """Capacity, in the terms the engine actually operates in.
 
@@ -480,7 +486,7 @@ def _capacity(free_bytes, direct=None):
     """
     streaming = SH.Transport.supports_follow_copy
     if direct is None:
-        direct = RIP.use_direct()
+        direct = _goes_direct()
     usable = max(0, free_bytes - WINDOW_BYTES)
     by_kind = {k: int(usable // v) for k, v in DISC_BYTES.items()}
     discs = by_kind["bluray"]
@@ -554,7 +560,7 @@ def status(user=Depends(require_user)):
         # A refused duplicate leaves no job and no file, so this is the only trace of
         # it. The page turns it into "you already ripped this, here it is".
         "duplicate": RIP.pending_duplicate(),
-        "library": P.library_status(),
+        "library": P.library_probe(),
         "led": {"detected": LED.available(), "state": LED.current_state(),
                 "device": LED.SPI_DEV},
         "power": PWR.status(),
@@ -839,11 +845,11 @@ def _library_room(drive):
     kinds = (["music"] if RIP.disc_family(drive) == "cd" else ["movie", "tv"])
     room = []
     for kind in kinds:
-        if not RIP.use_direct(kind=kind):
+        if not _goes_direct(kind):
             return None
         try:
             share, _ = db.destination(kind)
-            free = P.library_status(share).get("free_bytes")
+            free = P.library_probe(share).get("free_bytes")
         except Exception:
             free = None
         if not free:
@@ -1220,7 +1226,7 @@ def shares_list(user=Depends(require_user)):
     """
     return {"shares": db.list_shares(),
             "destinations": db.destinations(),
-            "library": {k: P.library_status(db.destination(k)[0]) for k in db.KINDS}}
+            "library": {k: P.library_probe(db.destination(k)[0]) for k in db.KINDS}}
 
 
 @app.get("/api/system/components")
@@ -1297,6 +1303,7 @@ def shares_remount(user=Depends(require_user)):
     """
     if P.IS_CONTAINER:
         # Nothing to mount from in here, but a folder that was away may be back.
+        P.library_probe_forget()
         lib = {k: P.library_status(db.destination(k)[0]) for k in db.KINDS}
         why = []
         for v in lib.values():
@@ -1318,6 +1325,7 @@ def shares_remount(user=Depends(require_user)):
 
     def check():
         nonlocal lib
+        P.library_probe_forget()         # the page asks again as soon as this answers
         lib = {k: P.library_status(db.destination(k)[0]) for k in db.KINDS}
         return all(v.get("mounted") for v in lib.values())
 

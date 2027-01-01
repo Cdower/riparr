@@ -78,4 +78,26 @@ check "an empty value is ignored" "$FAIL_REBOOT" "1000000000"
 check "a non-numeric value is ignored" "$ENABLED" "0"
 check "nothing was executed" "$([ -e "$touch_marker" ] && echo ran || echo no)" "no"
 
+echo "the settings are read when the database has changed, not every minute"
+T=$(mktemp -d)
+DB="$T/riparr.db" STAMP="$T/read" READ_AT="" PY="$T/py" READER="$T/reader"
+: > "$READER"
+printf '#!/bin/sh\necho x >> "%s/asked"\necho FAIL_ASSOC=9\n' "$T" > "$PY"
+chmod +x "$PY"
+asked() { [ -f "$T/asked" ] && grep -c x "$T/asked" || echo 0; }
+touch -d '-1 hour' "$DB"
+load_settings
+check "once to begin with" "$(asked) $FAIL_ASSOC" "1 9"
+load_settings; load_settings
+check "not again while nothing has changed" "$(asked)" "1"
+touch -d '+5 seconds' "$DB-wal"
+load_settings
+check "again after a write, which lands in the -wal file" "$(asked)" "2"
+rm "$DB-wal"; load_settings
+READ_AT=$((SECONDS - 3600)); load_settings
+check "and hourly whatever the clock says" "$(asked)" "3"
+STAMP="$T/nowhere/read"; load_settings; load_settings
+check "every time if there is nowhere to note it" "$(asked)" "5"
+rm -rf "$T"
+
 if [ "$FAILED" = 0 ]; then echo "all ok"; else echo "FAILED"; exit 1; fi

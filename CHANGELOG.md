@@ -58,6 +58,16 @@ identified. A moment's database error no longer ends ripping or sending until a 
 box checks that the new version answers. If it never does, and the old one did, the old
 one is put back and the Updates page says so.
 
+**Quieter when it has nothing to do.** The temperature watcher started about 13,000
+small programs an hour for as long as the box was on; now it is about 1,000. It and the
+Wi-Fi watchdog read their settings when something has changed rather than every minute.
+Page requests are no longer written to the card's log, a browser tab you aren't looking
+at asks for nothing, a steady status light is set once a second instead of twenty times,
+and the service starts faster after an update.
+
+**A NAS that has stopped answering no longer stalls the page.** The queue, the library
+settings, Home Assistant and `/metrics` share one question to it with a five-second limit.
+
 Also: a failed backup, ISO or music rip no longer leaves its tens of gigabytes on the
 card; pressing Rip as Auto Rip starts no longer starts two jobs; settings backups are
 written whole or not at all, and a damaged one says so; and a scratched data CD can't jam

@@ -105,10 +105,24 @@ parse_settings() {   # stdin: KEY=value lines; sets ENABLED/FAIL_* for the ones 
     return 0
 }
 
+# Reading them starts Python, every minute for as long as the box is on. So only when the
+# database has been written since the last read, and hourly in case the clock moved.
+STAMP="${RIPARR_NETWATCH_STAMP:-/run/riparr-netwatch.read}"
+READ_AT=""
+
+settings_changed() {
+    [ -n "$READ_AT" ] && [ -e "$STAMP" ] && [ $((SECONDS - READ_AT)) -lt 3600 ] || return 0
+    [ "$DB" -nt "$STAMP" ] || [ "$DB-wal" -nt "$STAMP" ]
+}
+
 load_settings() {
     [ -f "$READER" ] || return 0
+    settings_changed || return 0
     local out
-    out="$("$PY" "$READER" "$DB" 2>/dev/null)" || return 0
+    # Stamped first: a change made while they are being read is then seen next time.
+    { echo > "$STAMP"; } 2>/dev/null
+    READ_AT=$SECONDS
+    out="$("$PY" "$READER" "$DB" 2>/dev/null)" || { READ_AT=""; return 0; }
     [ -n "$out" ] && parse_settings <<< "$out"
     return 0
 }

@@ -948,6 +948,44 @@ def library_status(share=None):
     return out
 
 
+# Asking a share whose NAS has gone away can block for minutes, in the kernel, where
+# nothing can interrupt it. So anything that only wants to show the answer asks through
+# here: on a thread of its own, one at a time for each share, for LIBRARY_WAIT seconds
+# at the most. The rip engine asks directly, because it is about to write there.
+LIBRARY_WAIT = 5.0
+LIBRARY_FRESH = 3.0           # the page, MQTT and /metrics share one answer for this long
+
+_library_lock = threading.Lock()
+_library_probes = {}          # (share id, mount) -> (thread, answer dict, when it was asked)
+
+
+def library_probe_forget():
+    """Ask again next time: something has just been done that changes the answer."""
+    with _library_lock:
+        for key in [k for k, p in _library_probes.items() if not p[0].is_alive()]:
+            del _library_probes[key]
+
+
+def library_probe(share=None):
+    """`library_status()`, or "it isn't answering" when it doesn't in time."""
+    key = (share and share.get("id"), library_mount(share))
+    with _library_lock:
+        probe = _library_probes.get(key)
+        if probe is None or (not probe[0].is_alive()
+                             and time.monotonic() - probe[2] >= LIBRARY_FRESH):
+            answer = {}
+            t = threading.Thread(target=lambda: answer.update(library_status(share)),
+                                 name="riparr-library-probe", daemon=True)
+            probe = _library_probes[key] = (t, answer, time.monotonic())
+            t.start()
+    t, answer, asked = probe
+    t.join(max(0, asked + LIBRARY_WAIT - time.monotonic()))
+    if t.is_alive() or not answer:
+        return {"mount": library_mount(share), "mounted": False, "free_bytes": None,
+                "reason": "Your library share isn't answering."}
+    return dict(answer)
+
+
 # ─────────────────────── how fast is this card, really? ───────────────────────
 #
 # SD cards lie on the packaging and vary by an order of magnitude, and the difference

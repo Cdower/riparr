@@ -996,14 +996,19 @@ def _ensure_default_share():
 # ── jobs / discs (queue + history) ──
 
 def list_jobs(states=None, limit=50):
-    q = "SELECT * FROM jobs"
+    # Ids first, rows second. A season's row carries its whole plan, and sorting full rows
+    # read every one in the history off the card to keep a handful.
+    q = "SELECT id FROM jobs"
     args = []
     if states:
         q += " WHERE state IN (%s)" % ",".join("?" * len(states))
         args += list(states)
     q += " ORDER BY COALESCE(started_at,0) DESC LIMIT ?"
     args.append(limit)
-    return [dict(r) for r in conn().execute(q, args)]
+    c = conn()
+    rows = (c.execute("SELECT * FROM jobs WHERE id=?", (r["id"],)).fetchone()
+            for r in c.execute(q, args).fetchall())
+    return [dict(r) for r in rows if r]
 
 
 def job_counts():

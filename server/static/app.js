@@ -818,11 +818,11 @@ views.queue = async () => {
   // the one thing on this page that changes without the user doing anything -- a disc
   // goes in and nothing on screen knew, and the Refresh button re-rendered the same
   // stale snapshot, so it looked broken rather than slow.
-  const [q, st, ar] = await Promise.all([
+  const [q, st] = await Promise.all([
     api.get("/api/queue"),
     api.get("/api/status"),
-    api.get("/api/autorip"),
   ]);
+  const ar = st.autorip;
   // A refused duplicate leaves nothing on this page to look at -- no job, no file --
   // so the page it belongs on is Discs, next to the disc in question and the button
   // that overrides the refusal. Checked here because this is the only view that keeps
@@ -3927,6 +3927,7 @@ let mkTimer = null;
 function watchMakeMKV() {
   if (mkTimer) return;
   const tick = async () => {
+    if (document.hidden) return;
     let st;
     try { st = await api.get("/api/makemkv/install"); } catch (e) { return; }
     const phase = st.phase || "idle";
@@ -4045,6 +4046,7 @@ function scheduleLiveRefresh(section) {
 
 /* Coming back to the tab should show now, not in a second and a bit. */
 document.addEventListener("visibilitychange", () => {
+  if (!document.hidden && powerTimer) refreshPowerBanner();
   if (!document.hidden && (location.hash.replace(/^#\//, "").split("/")[0] || "queue") === "queue") {
     route();
   }
@@ -5349,6 +5351,7 @@ $("#sys-poweroff").onclick = (e) => {
    which can be hours, so the page says so and offers the way back. */
 let powerTimer = null;
 async function refreshPowerBanner() {
+  if (document.hidden) return;             // asked again the moment the tab is back
   const el = $("#power-banner");
   let p;
   try { p = await api.get("/api/system/power"); } catch (e) { return; }

@@ -194,6 +194,10 @@ build_venv() {   # release dir
   "$rel/.venv/bin/pip" install --quiet --disable-pip-version-check \
       --require-hashes -r "$reqs" || return 1
   own "$rel/.venv"
+  # The service cannot write beside its own code, so without this every start compiles
+  # all of it again. Only a saving: a file that will not compile is found out on start.
+  "$rel/.venv/bin/python" -I -m compileall -q "$rel/server" >/dev/null 2>&1 || true
+  own "$rel/server"
 }
 
 # The tree is root's by now (own), so its own apply-system.sh is run: its first act

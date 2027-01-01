@@ -12,38 +12,16 @@ directory listing: no subprocess, no command to the drive, no write to the card.
 page is rendered at most once per `CACHE_SECONDS`, however many scrapers ask.
 
 The library is the one thing that can be slow: a statvfs on a share whose NAS has gone
-away can block for minutes. It is asked on a thread of its own, one at a time, and a
-check gets `LIBRARY_WAIT` to answer before the library is reported as unavailable. That is
+away can block for minutes. It is asked through `platform.library_probe`, where a check
+gets `LIBRARY_WAIT` to answer before the library is reported as unavailable. That is
 long enough for a NAS waking its disks and short enough for Prometheus's own 10 s
 timeout. It is counted from when the check began, so a dead NAS holds up one scrape, not
 every one.
 """
-import threading
-import time
-
 from . import __version__, db, platform as P, rip as RIP, system as SY
 
 CONTENT_TYPE = "text/plain; version=0.0.4; charset=utf-8"
 CACHE_SECONDS = 10
-LIBRARY_WAIT = 5.0
-
-_probe_lock = threading.Lock()
-_probe = None                 # (thread, answer dict, when to stop waiting)
-
-
-def _library():
-    """`P.library_status()`, or {} when it does not answer in time."""
-    global _probe
-    with _probe_lock:
-        if _probe is None or not _probe[0].is_alive():
-            answer = {}
-            t = threading.Thread(target=lambda: answer.update(P.library_status()),
-                                 name="riparr-metrics-library", daemon=True)
-            _probe = (t, answer, time.monotonic() + LIBRARY_WAIT)
-            t.start()
-        t, answer, deadline = _probe
-    t.join(max(0, deadline - time.monotonic()))
-    return {} if t.is_alive() else answer
 
 
 def _families():
@@ -67,7 +45,7 @@ def _families():
         yield ("riparr_staging_size_bytes", "Size of the filesystem rips are staged on.",
                [({}, st["total_bytes"])])
 
-    lib = _library()
+    lib = P.library_probe()
     yield ("riparr_library_available",
            "1 if the default library share is mounted, writable and answering.",
            [({}, int(bool(lib.get("mounted"))))])

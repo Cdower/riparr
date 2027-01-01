@@ -110,9 +110,10 @@ asked = {"n": 0}
 
 def counting_state():
     asked["n"] += 1
-    return "ready"
+    return showing
 
 
+showing = "ready"                        # one steady colour
 led.current_state = counting_state
 led.TICK, led.STATE_EVERY = 0.01, 0.2
 
@@ -136,7 +137,10 @@ check("no LED: nothing is written", writes, 0)
 led.available = lambda: True
 n, writes = run_loop(0.5)
 check("LED: the state is computed about every STATE_EVERY, not every tick", n <= 4, True)
-check("LED: the animation still runs every tick", writes >= 10, True)
+check("LED: a colour that isn't moving is written no oftener than that", 1 <= writes <= 4, True)
+showing = next(k for k, v in led.STATES.items() if v[1] == "breathe")
+n, writes = run_loop(1.0)
+check("LED: an animation still runs", writes >= 10, True)
 
 print()
 if failures:

@@ -589,7 +589,7 @@ class Transport:
                 out[full[len(remote) + 1:]] = size
         return out
 
-    def put(self, local_path, name, progress=None, cancel=None, poll=4.0):
+    def put(self, local_path, name, progress=None, cancel=None, poll=15.0):
         """Upload a whole file under a hidden name, check its size, then rename it.
 
         A film that is half there must never carry the film's name: a media server
@@ -599,7 +599,8 @@ class Transport:
         says the share went away rather than refused; rip._share_dropped reads it.
 
         `progress(bytes_sent, bytes_total)` is called from a watcher thread roughly
-        every `poll` seconds. Without it the queue shows a bar that does not move for
+        every `poll` seconds. Each one is a new connection to the NAS, so not often, but
+        without it the queue shows a bar that does not move for
         three hours, which reads as a hang and gets the cable pulled -- the exact
         failure the amber LED exists to prevent.
         """
@@ -868,8 +869,10 @@ def verify_remote_tree(transport, name, local_dir, progress=None, mode="quick"):
 
 
 def sha256_file(path, progress=None, chunk=1 << 20):
+    """The file's SHA-256. `progress(done, total)` at most once a second: each call is a
+    database write on the card, and a fast disk used to cause hundreds of them."""
     h = hashlib.sha256()
-    done = 0
+    done, told = 0, 0.0
     total = os.path.getsize(path)
     with open(path, "rb") as f:
         while True:
@@ -878,6 +881,8 @@ def sha256_file(path, progress=None, chunk=1 << 20):
                 break
             h.update(b)
             done += len(b)
-            if progress:
+            now = time.monotonic()
+            if progress and (now - told >= 1 or done >= total):
+                told = now
                 progress(done, total)
     return h.hexdigest()

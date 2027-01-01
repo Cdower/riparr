@@ -393,7 +393,7 @@ def _health(problems):
 def _library(share):
     if not share:
         return "not_configured", None, {"problem": "No library share is set up."}
-    lib = P.library_status(share)
+    lib = P.library_probe(share)
     attrs = {"share": "//%s/%s" % (share["host"], share["path"]),
              "mounted": bool(lib.get("mounted"))}
     state = "ready"
