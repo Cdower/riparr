@@ -1,0 +1,14 @@
+# Only what docker/Dockerfile copies.
+*
+!LICENSE
+!docker/entrypoint.sh
+!packaging/*.sh
+!packaging/*.path
+!packaging/makemkv-manifest.json
+!packaging/safe-untar.py
+!server/requirements.txt
+!server/riparr
+!server/static
+!tools/makemkv-install.sh
+**/__pycache__
+**/.DS_Store

@@ -14,7 +14,8 @@ Four things, in the order a request meets them:
 
   1. a body limit     RIPARR_MAX_BODY_BYTES (default 64 MiB): a Content-Length over it
                       is refused with 413 before anything is read, and a streamed body
-                      that grows past it is cut off at the byte
+                      that grows past it is cut off at the byte. KEYDB.cfg may be
+                      larger, unless the operator set the limit
   2. the gate         RIPARR_AUTH_TOKEN, when set: every /api/* request needs either
                       `Authorization: Bearer <token>` or the gate cookie that a login
                       carrying the token earns, except the handful the page needs
@@ -42,6 +43,9 @@ from starlette.exceptions import HTTPException
 from . import platform as P
 
 DEFAULT_MAX_BODY = 64 * 1024 * 1024
+# The one upload that is bigger than that: keydb.MAX_BYTES, and a little over so that a
+# file past it is told what is wrong with it rather than how many bytes it may have.
+ROUTE_MAX_BODY = {("PUT", "/api/makemkv/keydb"): 130 * 1024 * 1024}
 GATE_COOKIE = "riparr_gate"
 GATE_MAX_AGE = 60 * 60 * 24 * 30
 REQUEST_HEADER = b"x-riparr-request"
@@ -76,11 +80,13 @@ def metrics_token():
     return (os.environ.get("RIPARR_METRICS_TOKEN") or "").strip()
 
 
-def max_body():
+def max_body(method="", path=""):
+    """An operator's own limit holds everywhere; the default has the one exception."""
+    default = ROUTE_MAX_BODY.get((method, path), DEFAULT_MAX_BODY)
     try:
-        return int(os.environ.get("RIPARR_MAX_BODY_BYTES") or DEFAULT_MAX_BODY)
+        return int(os.environ.get("RIPARR_MAX_BODY_BYTES") or default)
     except ValueError:
-        return DEFAULT_MAX_BODY
+        return default
 
 
 def cookie_secure():
@@ -180,7 +186,7 @@ class Edge:
         headers = _headers(scope)
 
         # 1. the body limit, from the declared length first
-        limit = max_body()
+        limit = max_body(method, path)
         declared = headers.get(b"content-length")
         if declared is not None:
             try:

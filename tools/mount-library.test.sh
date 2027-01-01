@@ -62,6 +62,7 @@ chmod +x "$BIN"/*
 export PATH="$BIN:$PATH"
 
 export RIPARR_DB="$T/riparr.db" RIPARR_LIBRARY_MOUNT="$MOUNT" RIPARR_RUN_DIR="$T"
+export RIPARR_STATUS_DIR="$T/status"
 # The server's own interpreter when there is one (a checkout), else whatever python3
 # is on the path (CI, which installs the server's dependencies into it).
 PY="$REPO/server/.venv/bin/python"; [ -x "$PY" ] || PY=python3
@@ -86,6 +87,17 @@ check "the password file does not outlive the mount" "$(find "$T" -maxdepth 1 -n
 run
 check "a second run leaves it alone" "$(mounted)" "/srv/library //nas-a/Media;"
 check "a second run neither unmounts nor mounts" "$(calls)" ""
+
+check "and it is reported as connected" "$(cut -f1,2 "$T/status/mount-status.tsv" | tr '\t' ' ')" "$A 1"
+
+echo "a link the service planted beside its database is not written through"
+# The log and the status used to live in the service's own directory, and this runs as root.
+mkdir -p "$T/logs"; echo precious > "$T/victim"
+ln -s "$T/victim" "$T/logs/mount.txt"; ln -s "$T/victim" "$T/mount-status.tsv"
+ln -s "$T/victim" "$T/mount-status.tsv.tmp"; ln -s "$T/victim" "$T/logs/mount.txt.tmp"
+run
+check "the file it pointed at is untouched" "$(cat "$T/victim")" "precious"
+rm -rf "$T/logs" "$T/mount-status.tsv" "$T/mount-status.tsv.tmp"
 
 echo "the source is compared case-insensitively"
 : > "$STATE"; printf '%s\t%s\n' "$MOUNT" "//NAS-A/media" >> "$STATE"
@@ -159,6 +171,7 @@ touch "$T/umount-fails"
 run
 rm -f "$T/umount-fails"
 check "the stuck mount is left, nothing is stacked on it" "$(mounted)" "/srv/library //stale/Old;"
+check "and the page is told that share is not connected" "$(cut -f2 "$T/status/mount-status.tsv")" "0"
 echo
 if [ "$FAILED" = 1 ]; then echo "FAILED"; exit 1; fi
 echo "all good"

@@ -1,0 +1,39 @@
+# The container image (docker/Dockerfile), for Unraid and anybody else with Docker.
+#
+# Every push and pull request builds it on both processors, starts it and walks it through
+# setup. Nothing is published: people build it themselves, from docker/docker-compose.yml.
+#
+# MakeMKV is not in the image and must not get in: the check below fails if it does.
+name: Docker
+
+on:
+  push:
+    branches: ["**"]
+  pull_request:
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { arch: amd64, runner: ubuntu-latest }
+          - { arch: arm64, runner: ubuntu-24.04-arm }
+    runs-on: ${{ matrix.runner }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      - name: Build
+        run: docker build -f docker/Dockerfile -t riparr:${{ matrix.arch }} .
+
+      - name: MakeMKV and libdvdcss are not in it
+        run: |
+          found=$(docker run --rm --entrypoint sh riparr:${{ matrix.arch }} -c \
+            'find / -xdev \( -iname "makemkvcon*" -o -iname "libmakemkv*" -o -iname "libdvdcss*" \)')
+          if [ -n "$found" ]; then echo "::error::the image contains $found"; exit 1; fi
+
+      - name: Start it and set it up
+        run: bash docker/check.sh riparr:${{ matrix.arch }}

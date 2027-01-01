@@ -17,11 +17,14 @@ The cost is that a network whose security line is genuinely missing is assumed s
 which is the safe direction: it asks for a password that is not needed rather than
 silently trying to join a protected network without one.
 """
+import atexit
 import ctypes
 import json
 import os
 import re
+import shutil
 import subprocess
+import threading
 import time
 
 try:
@@ -290,13 +293,24 @@ def keep_awake_command(pid):
 #
 # So the sequence is fixed and it is not optional:
 #
-#   1. find every volume sitting on this physical disk        (by device number, exactly)
+#   1. find every volume sitting on this physical disk        (by device number, exactly,
+#                                                              drive letter or not)
 #   2. FSCTL_LOCK_VOLUME each one                             (fails if anything has a file open)
 #   3. FSCTL_DISMOUNT_VOLUME each one                         (the filesystem lets go)
 #   4. hold those handles open for the whole write            (closing one remounts it)
 #   5. FSCTL_ALLOW_EXTENDED_DASD_IO on the disk handle        (best effort; see _WinSink)
-#   6. write whole sectors, out of page-aligned memory
-#   7. IOCTL_DISK_UPDATE_PROPERTIES                           (re-read the partition table)
+#   6. IOCTL_DISK_DELETE_DRIVE_LAYOUT                         (no partitions, so no volumes)
+#   7. write whole sectors, out of page-aligned memory, with the first block left blank
+#   8. read the card back through the same handle
+#   9. write the first block, and let go
+#  10. IOCTL_DISK_UPDATE_PROPERTIES                           (re-read the partition table)
+#
+# Steps 7 to 9 are in that order because the first block is the partition table. Once it
+# is on the card, anything that makes Windows look -- another program refreshing its list
+# of disks, or the card reader itself -- mounts a Raspberry Pi image's FAT partition.
+# During the write that is "Access is denied" at the partition's first sector; before the
+# read-back it is Windows' own files where the image should be (#38). An Orange Pi image
+# has no partition Windows can mount, so it never showed.
 #
 # Step 4 is the one that is easy to get wrong: the lock is a property of the handle, not
 # of the volume, so a `with` block that tidies up early hands the card back to Windows
@@ -315,8 +329,12 @@ FSCTL_UNLOCK_VOLUME = 0x0009001C
 FSCTL_DISMOUNT_VOLUME = 0x00090020
 FSCTL_ALLOW_EXTENDED_DASD_IO = 0x00090083
 IOCTL_DISK_UPDATE_PROPERTIES = 0x00070140
+IOCTL_DISK_DELETE_DRIVE_LAYOUT = 0x0007C100
 IOCTL_STORAGE_EJECT_MEDIA = 0x002D4808
 IOCTL_STORAGE_GET_DEVICE_NUMBER = 0x002D1080
+
+# How they read in an OSError, whatever language Windows is in.
+DENIED, WRITE_PROTECTED = "winerror 5]", "winerror 19]"
 
 MEM_COMMIT = 0x00001000
 MEM_RESERVE = 0x00002000
@@ -359,10 +377,19 @@ def _bind():
     k.ReadFile.restype = wintypes.BOOL
     k.ReadFile.argtypes = [wintypes.HANDLE, ctypes.c_void_p, wintypes.DWORD,
                            ctypes.POINTER(wintypes.DWORD), ctypes.c_void_p]
+    k.SetFilePointerEx.restype = wintypes.BOOL
+    k.SetFilePointerEx.argtypes = [wintypes.HANDLE, ctypes.c_longlong, ctypes.c_void_p,
+                                   wintypes.DWORD]
     k.FlushFileBuffers.restype = wintypes.BOOL
     k.FlushFileBuffers.argtypes = [wintypes.HANDLE]
     k.GetLogicalDrives.restype = wintypes.DWORD
     k.GetLogicalDrives.argtypes = []
+    k.FindFirstVolumeW.restype = wintypes.HANDLE
+    k.FindFirstVolumeW.argtypes = [wintypes.LPWSTR, wintypes.DWORD]
+    k.FindNextVolumeW.restype = wintypes.BOOL
+    k.FindNextVolumeW.argtypes = [wintypes.HANDLE, wintypes.LPWSTR, wintypes.DWORD]
+    k.FindVolumeClose.restype = wintypes.BOOL
+    k.FindVolumeClose.argtypes = [wintypes.HANDLE]
     k.VirtualAlloc.restype = ctypes.c_void_p
     k.VirtualAlloc.argtypes = [ctypes.c_void_p, ctypes.c_size_t, wintypes.DWORD,
                                wintypes.DWORD]
@@ -450,10 +477,16 @@ def raw_device(dev):
     return dev
 
 
+def _error(path=None):
+    """The last Windows error, with its number: the sentence is translated."""
+    code = ctypes.get_last_error()
+    return OSError(0, ctypes.FormatError(code).strip(), path, code)
+
+
 def _open(path, access, share=FILE_SHARE_READ | FILE_SHARE_WRITE, flags=0):
     h = _k32().CreateFileW(path, access, share, None, OPEN_EXISTING, flags, None)
     if not h or h == _invalid_handle():
-        raise OSError(0, ctypes.FormatError(ctypes.get_last_error()).strip(), path)
+        raise _error(path)
     return h
 
 
@@ -469,8 +502,22 @@ def _ioctl(handle, code, out_size=0):
     ok = _k32().DeviceIoControl(handle, code, None, 0, buf,
                                 out_size, ctypes.byref(returned), None)
     if not ok:
-        raise OSError(0, ctypes.FormatError(ctypes.get_last_error()).strip())
+        raise _error()
     return buf.raw[:returned.value] if buf else b""
+
+
+def _seek(handle, offset):
+    if not _k32().SetFilePointerEx(handle, offset, None, 0):
+        raise _error()
+
+
+def _read(handle, scratch, count):
+    """Up to `count` bytes from where the handle is, through an aligned buffer."""
+    got = wintypes.DWORD()
+    if not _k32().ReadFile(handle, ctypes.c_void_p(scratch.addr), count,
+                           ctypes.byref(got), None):
+        raise _error()
+    return scratch.take(got.value)
 
 
 def _volumes_on(number):
@@ -503,25 +550,79 @@ def _volumes_on(number):
     return out
 
 
+def _all_volumes_on(number):
+    r"""Every volume on physical disk `number`, as ("\\?\Volume{guid}", partition).
+
+    By volume name rather than by drive letter, because a mounted volume does not need a
+    letter. A card with a second partition, one Windows chose not to letter, or any card
+    at all on a machine with automount off, has volumes `_volumes_on` cannot see -- and
+    Windows guards their sectors just the same. The write was then refused with "Access
+    is denied", as administrator, until the card was wiped by hand (#7).
+    """
+    k, out = _k32(), []
+    name = ctypes.create_unicode_buffer(512)
+    find = k.FindFirstVolumeW(name, len(name))
+    if not find or find == _invalid_handle():
+        return out
+    try:
+        while True:
+            path = name.value.rstrip("\\")         # with the slash, it is the root folder
+            try:
+                h = _open(path, 0)                  # 0: asks about it without reading it
+            except OSError:
+                h = None
+            if h:
+                try:
+                    raw = _ioctl(h, IOCTL_STORAGE_GET_DEVICE_NUMBER,
+                                 ctypes.sizeof(_StorageDeviceNumber))
+                    sdn = _StorageDeviceNumber.from_buffer_copy(raw)
+                    if sdn.DeviceNumber == number:
+                        out.append((path, sdn.PartitionNumber))
+                except OSError:
+                    pass                            # spans disks, or is not on one
+                finally:
+                    _close(h)
+            if not k.FindNextVolumeW(find, name, len(name)):
+                break
+    finally:
+        k.FindVolumeClose(find)
+    return out
+
+
 class _LockedVolumes:
     """Locked and dismounted volumes, held open for as long as this object lives."""
+
+    # A lock is refused while anything has a file open, and on a card that was just
+    # plugged in something usually has for a second or two: the indexer, the antivirus,
+    # an AutoPlay window reading the label.
+    TRIES = 12
 
     def __init__(self, number):
         self.handles = []
         self.failed = []
-        for letter, _partno in _volumes_on(number):
+        letters = {p: l for l, p in _volumes_on(number)}
+        for path, partno in _all_volumes_on(number):
+            shown = letters.get(partno) or "partition %d" % partno
             try:
-                h = _open(r"\\.\%s" % letter, GENERIC_READ | GENERIC_WRITE)
+                h = _open(path, GENERIC_READ | GENERIC_WRITE)
             except OSError as e:
-                self.failed.append((letter, str(e)))
+                self.failed.append((shown, str(e)))
                 continue
+            for attempt in range(self.TRIES):
+                try:
+                    _ioctl(h, FSCTL_LOCK_VOLUME)
+                    break
+                except OSError:
+                    time.sleep(0.25)
             try:
-                _ioctl(h, FSCTL_LOCK_VOLUME)
+                # Without the lock too. A dismount on its own takes the filesystem away
+                # from whatever is still holding a file, which on a card that is about to
+                # be overwritten end to end is the intention.
                 _ioctl(h, FSCTL_DISMOUNT_VOLUME)
                 self.handles.append(h)
             except OSError as e:
                 _close(h)
-                self.failed.append((letter, str(e)))
+                self.failed.append((shown, str(e)))
 
     def release(self):
         for h in self.handles:
@@ -559,7 +660,7 @@ def unmount_disk(dev):
 class _WinSink:
     r"""A writable handle on \\.\PHYSICALDRIVEn that takes arbitrary-sized chunks.
 
-    Three things the caller should not have to know about:
+    Four things the caller should not have to know about:
 
     * **Whole sectors only.** Unbuffered IO means every write must be a multiple of the
       sector size, so short chunks are held back and joined to the next one. The tail is
@@ -570,11 +671,15 @@ class _WinSink:
     * **The partition boundary.** Without FSCTL_ALLOW_EXTENDED_DASD_IO a write to a disk
       handle is clipped at the first partition, so the image would land truncated and
       the card would not boot.
+    * **The partition table goes on last.** The first block is kept back until `close()`,
+      so there is no volume for Windows to mount while the card is written and, through
+      `open_reader()`, checked. `abandon()` lets go without writing it.
     """
 
     def __init__(self, dev):
         self.number = _drive_number(dev)
         self.buf = bytearray()
+        self.first = b""
         self.err = ""
         self.handle = None
         self.scratch = None
@@ -591,7 +696,22 @@ class _WinSink:
                 _ioctl(self.handle, FSCTL_ALLOW_EXTENDED_DASD_IO)
             except OSError:
                 pass
+            # Forget the partitions before overwriting them. With no partitions there are
+            # no volumes, so nothing can be remounted under the write or guard its
+            # sectors from it -- what wiping the card by hand did for people. Best
+            # effort: a card with no partition table has nothing to delete.
+            try:
+                _ioctl(self.handle, IOCTL_DISK_DELETE_DRIVE_LAYOUT)
+            except OSError:
+                pass
+            # And blank the first block, for a card that is one filesystem with no
+            # partition table, or a reader that refuses the call above.
             self.scratch = _Aligned(CHUNK)
+            self._emit(bytes(SECTOR))
+            try:
+                _ioctl(self.handle, IOCTL_DISK_UPDATE_PROPERTIES)
+            except OSError:
+                pass
         except BaseException:
             self._teardown()
             raise
@@ -616,7 +736,7 @@ class _WinSink:
             ok = k.WriteFile(self.handle, ctypes.c_void_p(self.scratch.addr),
                              len(piece), ctypes.byref(done), None)
             if not ok:
-                raise OSError(0, ctypes.FormatError(ctypes.get_last_error()).strip())
+                raise _error()
             if done.value == 0:
                 raise OSError(0, "the card accepted no data")
             # A short write on an unbuffered handle is still sector-aligned, so
@@ -624,36 +744,69 @@ class _WinSink:
             off += done.value
 
     def write(self, chunk):
+        if len(self.first) < SECTOR:
+            need = SECTOR - len(self.first)
+            self.first += chunk[:need]
+            chunk = chunk[need:]
         self.buf += chunk
         if len(self.buf) >= CHUNK:
             n = (len(self.buf) // SECTOR) * SECTOR
-            if n:
+            try:
                 self._emit(bytes(self.buf[:n]))
-                del self.buf[:n]
+            except OSError as e:
+                self.err = str(e)
+                raise
+            del self.buf[:n]
 
-    def close(self):
-        """Returns (returncode, error). Pads the tail out to a whole sector first."""
-        rc = 0
+    def _finish(self):
+        """Everything but the first block. Pads the tail out to a whole sector."""
+        if self.err:
+            raise OSError(self.err)
         try:
             if self.buf:
-                pad = (-len(self.buf)) % SECTOR
-                self._emit(bytes(self.buf) + b"\x00" * pad)
+                self._emit(bytes(self.buf) + b"\x00" * ((-len(self.buf)) % SECTOR))
                 self.buf = bytearray()
-            _k32().FlushFileBuffers(self.handle)
-            # Deliberately *not* IOCTL_DISK_UPDATE_PROPERTIES here. Telling Windows to
-            # re-read the partition table makes it mount the volume it finds, and the
-            # very next thing that happens is reading the card back to check it -- with
-            # a live filesystem driver writing its own housekeeping onto the card
-            # underneath the read. `writer.py` calls `rescan_partitions()` when it is
-            # actually ready, which is after the verify.
+            if not _k32().FlushFileBuffers(self.handle):
+                raise _error()
         except OSError as e:
             self.err = str(e)
-            rc = 1
-        finally:
-            # Only now: releasing the volume locks earlier hands the card back to
-            # Windows mid-write.
-            self._teardown()
-        return rc, self.err
+            raise
+
+    def open_reader(self):
+        """Read back what was written, while the card is still held.
+
+        The first block comes from memory, as it is not on the card yet. `close()` reads
+        that one back itself.
+        """
+        self._finish()
+        return _WinReader(sink=self)
+
+    def close(self):
+        """Put the first block on the card and let go. Returns (returncode, error)."""
+        try:
+            self._finish()
+            if self.first:
+                first = self.first.ljust(SECTOR, b"\x00")
+                _seek(self.handle, 0)
+                self._emit(first)
+                # By now Windows may be mounting what it describes. That changes nothing
+                # here: no partition starts this early on the card.
+                _seek(self.handle, 0)
+                if _read(self.handle, self.scratch, SECTOR) != first:
+                    raise OSError("The card did not keep its partition table. It may be "
+                                  "failing or counterfeit.")
+            # Deliberately *not* IOCTL_DISK_UPDATE_PROPERTIES here: `writer.py` calls
+            # `rescan_partitions()` when it is ready for the volume to appear.
+        except OSError as e:
+            self.err = self.err or str(e)
+        return self.abandon()
+
+    def abandon(self):
+        """Let go of the card as it is. Returns (returncode, error)."""
+        # Only now: releasing the volume locks earlier hands the card back to Windows
+        # mid-write.
+        self._teardown()
+        return (1 if self.err else 0), self.err
 
 
 class _WinReader:
@@ -664,15 +817,20 @@ class _WinReader:
     written, out of RAM, and agree with itself every time.
     """
 
-    def __init__(self, dev):
-        # Lock and dismount first. Between the sink closing and this opening, Windows
-        # may have mounted the filesystem it now finds on the card -- and a mounted FAT
-        # volume writes to itself unprompted. Reading underneath one would compare the
-        # image against the image *plus* whatever Windows just did, and fail a card that
-        # is perfectly good.
-        self.locked = _LockedVolumes(_drive_number(dev))
+    def __init__(self, dev=None, sink=None):
+        self.locked = None
         self.handle = None
         self.scratch = None
+        if sink:
+            # Borrowed: the sink closes its own handle.
+            _seek(sink.handle, SECTOR)
+            self.handle, self.sink = sink.handle, sink
+            self.scratch = _Aligned(CHUNK)
+            self.spare = sink.first
+            return
+        self.sink = None
+        # Lock and dismount first: a mounted FAT volume writes to itself unprompted.
+        self.locked = _LockedVolumes(_drive_number(dev))
         try:
             self.handle = _open(dev, GENERIC_READ, flags=FILE_FLAG_NO_BUFFERING)
             self.scratch = _Aligned(CHUNK)
@@ -684,17 +842,11 @@ class _WinReader:
     def read(self, n):
         out = self.spare[:n]
         self.spare = self.spare[len(out):]
-        k = _k32()
         while len(out) < n:
             want = min(CHUNK, ((n - len(out) + SECTOR - 1) // SECTOR) * SECTOR)
-            got = wintypes.DWORD()
-            ok = k.ReadFile(self.handle, ctypes.c_void_p(self.scratch.addr),
-                            want, ctypes.byref(got), None)
-            if not ok:
-                raise OSError(0, ctypes.FormatError(ctypes.get_last_error()).strip())
-            if got.value == 0:
+            data = _read(self.handle, self.scratch, want)
+            if not data:
                 break
-            data = self.scratch.take(got.value)
             take = min(n - len(out), len(data))
             out += data[:take]
             self.spare = data[take:]
@@ -704,10 +856,11 @@ class _WinReader:
         if self.scratch is not None:
             self.scratch.free()
             self.scratch = None
-        if self.handle is not None:
+        if self.handle is not None and not self.sink:
             _close(self.handle)
-            self.handle = None
-        self.locked.release()
+        self.handle = None
+        if self.locked:
+            self.locked.release()
 
     def __enter__(self):
         return self
@@ -744,16 +897,19 @@ def rescan_partitions(dev):
 def eject(dev):
     """Best effort. Most card readers refuse this outright, and that is not a failure --
     the data is already flushed and the card is safe to pull."""
+    # Dismounting is what puts the settings just written to the boot partition on the
+    # card, rather than in Windows' cache.
+    locked = _LockedVolumes(_drive_number(dev))
     try:
         h = _open(dev, GENERIC_READ)
-    except OSError:
-        return
-    try:
-        _ioctl(h, IOCTL_STORAGE_EJECT_MEDIA)
+        try:
+            _ioctl(h, IOCTL_STORAGE_EJECT_MEDIA)
+        finally:
+            _close(h)
     except OSError:
         pass
     finally:
-        _close(h)
+        locked.release()
 
 
 def partition_devices(dev, partno):
@@ -779,21 +935,34 @@ def mount_boot(dev, partno):
         for letter, part in _volumes_on(number):
             if part == partno:
                 return letter + "\\", (lambda: None), ""
+        if attempt >= 4:
+            # No letter, but mounted all the same: with automount off, or no letters left,
+            # Windows never hands one out. The volume's own name is a path like any other.
+            for path, part in _all_volumes_on(number):
+                if part == partno and os.path.isdir(path + "\\"):
+                    return path + "\\", (lambda: None), ""
         if attempt == 4:
             rescan_partitions(dev)
         time.sleep(1.5)
     return None, (lambda: None), (
-        "Windows never gave the card's boot partition a drive letter. Unplug and "
-        "replug the card, then use Apply settings only.")
+        "Windows never mounted the card's boot partition. Unplug and replug the card, "
+        "then use Apply settings only.")
 
 
 def explain_write_error(err, xerr, rc, dev):
     blob = (str(err) + " " + str(xerr)).lower()
-    if "access is denied" in blob or "denied" in blob:
+    if WRITE_PROTECTED in blob or "write protected" in blob:
+        return ("The card is write-protected.\n\nSlide the small switch on the side of "
+                "the card or its adapter away from LOCK, then try again.\n\n%s"
+                % (err or xerr))
+    if DENIED in blob or "denied" in blob:
         return ("Windows denied access to %s.\n\n"
-                "Writing a card needs Administrator rights, and the elevation prompt "
-                "either did not appear or was dismissed. Antivirus software that "
-                "guards removable drives also produces this.\n\n%s"
+                "If you approved the administrator prompt, something on this computer "
+                "is guarding the card: Controlled folder access in Windows Security, "
+                "antivirus that protects removable drives, or a backup or sync "
+                "program. Allow the Preparer there, or close it, and try again. If the "
+                "prompt never appeared, start the Preparer with right-click, Run as "
+                "administrator.\n\n%s"
                 % (dev, err or "(no detail)"))
     if "in use" in blob or "being used" in blob or "sharing violation" in blob:
         return ("%s is still in use.\n\nClose any Explorer window showing the card, "
@@ -932,70 +1101,78 @@ def update_target(executable):
     exe = os.path.abspath(executable)
     if os.path.basename(exe).lower() in ("python.exe", "pythonw.exe"):
         return None
+    try:
+        os.remove(exe + ".old")        # what swap_and_relaunch left behind
+    except OSError:
+        pass
     return exe
 
 
 def swap_and_relaunch(archive, target, pid, rundir):
-    r"""Wait for this process to exit, replace the .exe, start it again.
+    r"""Put the new .exe where this one is, and start it as this one closes.
 
-    Windows holds an executable open for as long as it is running and will not let it be
-    replaced, which is the whole reason this is a separate process that waits. PowerShell
-    rather than a .bat: quoting a path with spaces in cmd is its own small tragedy, and
-    `C:\Users\Firstname Lastname\Downloads` is the normal case here.
+    Windows will not let a running program be overwritten, but it does let it be renamed.
+    So this is two renames, done here, where a refusal can still be shown. It used to be
+    a hidden PowerShell script in %TEMP%, meant to outlive the app and replace it from
+    outside. That is also what malware settling in looks like (#6), and it never ran:
+    PowerShell started with DETACHED_PROCESS exits at once, with 0, having done nothing.
+
+    The old copy cannot be deleted while it runs; `update_target` clears it next time.
     """
     parent = os.path.dirname(target) or "."
     if not os.access(parent, os.W_OK):
         return False, ("Riparr Preparer cannot update itself because %s is not "
                        "writable by you.\n\nMove it somewhere you own, or download the "
                        "new version yourself." % parent)
+    new, old = target + ".new", target + ".old"
+    try:
+        # Next to the target first, so that what follows is only ever a rename.
+        shutil.move(archive, new)
+        _rename(target, old)
+        try:
+            _rename(new, target)
+        except OSError:
+            _rename(old, target)
+            raise
+    except OSError as e:
+        try:
+            os.remove(new)
+        except OSError:
+            pass
+        return False, ("Windows would not replace %s.\n\nClose any other copy of Riparr "
+                       "Preparer and try again, or download the new version yourself."
+                       "\n\n%s" % (target, e))
 
-    script = os.path.join(rundir, "update.ps1")
-    ps = r'''
-$ErrorActionPreference = "Stop"
-$pidToWait = %(pid)d
-$src    = %(src)s
-$target = %(target)s
+    lock = threading.Lock()
 
-# Wait for the app to exit. Get-Process throws when the process is gone, which is the
-# signal we are waiting for rather than an error.
-for ($i = 0; $i -lt 200; $i++) {
-  if (-not (Get-Process -Id $pidToWait -ErrorAction SilentlyContinue)) { break }
-  Start-Sleep -Milliseconds 300
-}
+    def relaunch():
+        if lock.acquire(blocking=False):
+            # Without the variable, PyInstaller takes a program started by a copy of
+            # itself for its own second half, and runs it out of the old one's files.
+            subprocess.Popen([target], cwd=parent,
+                             env=dict(os.environ, PYINSTALLER_RESET_ENVIRONMENT="1"),
+                             stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
+                             stderr=subprocess.DEVNULL)
 
-# Even after the process is gone the file can stay locked for a moment. Retry rather
-# than failing the update on a race that resolves itself.
-$backup = "$target.old"
-Remove-Item -LiteralPath $backup -Force -ErrorAction SilentlyContinue
-for ($i = 0; $i -lt 40; $i++) {
-  try {
-    Move-Item -LiteralPath $target -Destination $backup -Force
-    Move-Item -LiteralPath $src -Destination $target -Force
-    break
-  } catch { Start-Sleep -Milliseconds 250 }
-}
-
-if (-not (Test-Path -LiteralPath $target)) {
-  # The swap did not complete; put the old one back so the user still has an app.
-  if (Test-Path -LiteralPath $backup) { Move-Item -LiteralPath $backup -Destination $target -Force }
-}
-Remove-Item -LiteralPath $backup -Force -ErrorAction SilentlyContinue
-Start-Process -FilePath $target
-''' % {"pid": pid, "src": _ps_quote(archive), "target": _ps_quote(target)}
-    with open(script, "w", encoding="utf-8") as f:
-        f.write(ps)
-
-    subprocess.Popen(
-        ["powershell", "-NoProfile", "-NonInteractive", "-WindowStyle", "Hidden",
-         "-ExecutionPolicy", "Bypass", "-File", script],
-        creationflags=_NOWINDOW | 0x00000008,      # DETACHED_PROCESS
-        stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+    # As late as possible, because the new one opens the same log file. The timer is for
+    # a window that will not close: bridge._quit_soon ends the process outright after
+    # about four seconds, and nothing registered with atexit runs then.
+    atexit.register(relaunch)
+    t = threading.Timer(3.5, relaunch)
+    t.daemon = True
+    t.start()
     return True, ""
 
 
-def _ps_quote(s):
-    """A PowerShell single-quoted string; the only escape inside one is a doubled quote."""
-    return "'" + str(s).replace("'", "''") + "'"
+def _rename(src, dst):
+    """os.replace, allowing for an antivirus still reading a file that just arrived."""
+    for attempt in range(40):
+        try:
+            return os.replace(src, dst)
+        except PermissionError:
+            if attempt == 39:
+                raise
+            time.sleep(0.25)
 
 
 # ─────────────────────────────── Location ───────────────────────────────

@@ -40,6 +40,10 @@ function toast(msg, kind = "") {
 
 const state = { status: null, settings: null };
 
+/* Null on the box, and the mapped library folder when Riparr runs in a container. There
+   the host has the power button, the Wi-Fi and the updates, so those are not drawn. */
+let container = null;
+
 /* ── formatting: the user should never see a gigabyte ───── */
 /* ── the current beta key ───────────────────────────────── */
 /* Fetched from the forum GuinpinSoft publishes it on, so the user can paste it in one
@@ -432,6 +436,8 @@ const wizard = {
       <p class="muted">Riparr looks for network shares on your LAN, then writes a real
         test file and reads it back. A wrong path found now is a wrong path you never
         discover at 3am on your first rip.</p>
+      ${container ? `<div class="section"><h2>A folder on this computer</h2><div>
+        ${folderForm("w")}</div></div>` : ""}
       <div class="section"><h2>Network shares<span class="grow"></span><button class="btn" id="w-scan">Scan again</button></h2>
         <div class="body" id="w-hosts"><div class="result busy"><span class="spin"></span>Looking for shares…</div></div>
         <div class="manual-row">
@@ -454,6 +460,7 @@ const wizard = {
     $("#w-manual").onkeydown = (e) => {
       if (e.key === "Enter") { e.preventDefault(); $("#w-manual-go").click(); }
     };
+    bindFolderForm("w", () => { $("#w-go").disabled = false; });
     this.scanHosts();
   },
 
@@ -839,14 +846,20 @@ views.queue = async () => {
   state.status = st;
   const drives = state.status.drives || [];
   const inTray = drives.find(d => d.present);
-  setDiscArt(inTray && inTray.label);       // fire and forget; never blocks the render
+  // Once the disc is identified its job has a real title, which finds a poster where a
+  // short volume label ("EXFLM_NA") never would.
+  const trayJob = inTray && jobs.find(j => j.title && j.disc_label === inTray.label);
+  setDiscArt(inTray && ((trayJob && trayJob.title) || inTray.label));   // fire and forget
   const busy = jobs.some(j => j.state !== "needs_input");
   const loaded = drives.find(d => d.present);
+  // One button, both directions. The server decides which from the drive itself; the
+  // label only says what it is about to do, so a stale one costs nothing.
+  const trayOpen = drives.some(d => d.tray === "open");
   return `
     ${head("Queue", "Ripping and uploading happen as one overlapping operation.",
            `<button class="tool" id="t-refresh"><span class="ti">${icon("arrows-rotate")}</span>Refresh</button>
             <button class="tool" id="t-eject" ${drives.length && !busy ? "" : "disabled"}>
-              <span class="ti">${icon("eject")}</span>Eject</button>`)}
+              <span class="ti">${icon("eject")}</span>${trayOpen ? "Close tray" : "Eject"}</button>`)}
     ${autoRipPanel(ar)}
     <div class="card disc-cell${artState.image ? " has-art" : ""}">
       ${artState.image ? `<div class="tray-art" role="presentation"
@@ -1183,6 +1196,14 @@ function seasonPrompt(j) {
   const held = !!(plan.hold && j.local_path);
   const verb = held ? "File" : "Rip";
   const extrasShown = (plan.extras || []).filter(x => !held || x.state === "ripped");
+  // Any season plan can turn out to be a film -- two versions of one film can read as
+  // two episodes. Plans made before the server offered a choice get
+  // the longest title, under the plan's name.
+  const filmRows = (plan.episodes || []).filter(e => !held || e.state === "ripped");
+  const film = plan.film_option || (filmRows.length ? {
+    title_index: filmRows.reduce((a, b) => (b.seconds > a.seconds ? b : a)).title_index,
+    name: plan.series || j.title || "",
+  } : null);
   const opts = plan.series_options || [];
   const trust = { high: ["Read off the disc", "ok"], medium: ["Very likely right", ""],
                   low: ["A guess", "warn"] }[plan.confidence] || ["", ""];
@@ -1205,7 +1226,7 @@ function seasonPrompt(j) {
         <label class="f"><span>Series</span>
           ${opts.length ? `
             <select id="ep-series">
-              ${opts.map(o => `<option value="${o.id}"
+              ${opts.map(o => `<option value="${o.id}" data-name="${esc(o.name || "")}"
                 ${o.id === plan.series_id ? "selected" : ""}>${esc(o.name)}${
                   o.year ? ` (${esc(o.year)})` : ""}${
                   o.network ? ` — ${esc(o.network)}` : ""}</option>`).join("")}
@@ -1253,7 +1274,9 @@ function seasonPrompt(j) {
         return "";
       })()}
 
-      <div class="ep-table" id="ep-rows" data-dvd="${esc(JSON.stringify(plan.dvd_map || {}))}">
+      <div class="ep-table" id="ep-rows" data-dvd="${esc(JSON.stringify(plan.dvd_map || {}))}"
+           data-names="${esc(JSON.stringify(plan.guide_names || {}))}"
+           data-season="${plan.season ?? ""}" data-sid="${plan.series_id || ""}">
         ${rows.map((e, i) => episodeRow(e, i, rows.length)).join("")}
       </div>
 
@@ -1266,7 +1289,9 @@ function seasonPrompt(j) {
             ${extrasShown.map(x => `
               <div class="ep-row ep-extra${x.include ? "" : " dropped"}" data-xi="${x.title_index}">
                 <input type="checkbox" class="ep-keep" ${x.include ? "checked" : ""}>
-                <span class="ep-num muted">Extra</span>
+                <span class="ep-num muted">${x.special
+                  ? esc(`S${String(x.special.season).padStart(2, "0")}E${String(x.special.episode).padStart(2, "0")}`)
+                  : "Extra"}</span>
                 <span class="ep-dur">${esc(duration(x.seconds))}</span>
                 <input class="ep-title" value="${esc(x.name || "")}" placeholder="What is it?">
                 <span class="ep-src muted">Title ${x.title_index}</span>
@@ -1281,6 +1306,23 @@ function seasonPrompt(j) {
         <button class="btn" data-skip="${j.id}" data-held="${held ? 1 : ""}">${
           held ? "Discard what was read" : "Skip this disc"}</button>
       </div>
+      ${film ? `
+        <details class="ep-film">
+          <summary>Not episodes? File it as a film instead</summary>
+          <div class="btn-row">
+            <select id="film-title" aria-label="Which title is the film">
+              ${[...filmRows, ...extrasShown].map(r => `
+                <option value="${r.title_index}"${
+                  r.title_index === film.title_index ? " selected" : ""}>
+                  Title ${r.title_index} · ${esc(duration(r.seconds))}</option>`).join("")}
+            </select>
+            <input id="film-name" value="${esc(film.name || "")}"
+                   placeholder="Film name (Year)" aria-label="Film name">
+            <button class="btn" data-film="${j.id}">File as a film</button>
+          </div>
+          <div class="muted">Only the chosen title is filed, under Movies. The other
+            titles are let go.</div>
+        </details>` : ""}
       <div class="ep-credit muted">Episode names from
         <a href="https://www.tvmaze.com" target="_blank" rel="noopener">TVmaze</a>.</div>
     </div>`;
@@ -1294,9 +1336,12 @@ function episodeRow(e, i, total) {
       <span class="ep-num">${esc(episodeCode(e))}${span ? "" : ""}</span>
       <span class="ep-dur">${esc(duration(e.seconds))}</span>
       <input class="ep-title" value="${esc(e.episode_title || "")}"
+             data-orig="${esc(e.episode_title || "")}"
              placeholder="${span ? "Two episodes in one file" : "No name"}">
       <span class="ep-src muted">${esc(e.source || `Title ${e.title_index}`)}</span>
       <span class="ep-move">
+        <button class="btn tiny" data-special="${e.title_index}"
+                title="File as a special (Season 00), outside the numbering">S00</button>
         <button class="btn tiny" data-up="${e.title_index}" ${i === 0 ? "disabled" : ""}
                 title="Move earlier">↑</button>
         <button class="btn tiny" data-down="${e.title_index}"
@@ -1345,7 +1390,7 @@ function identifyPrompt(j) {
           <div class="ni-label">Which title is the film?</div>
           ${titles.map(t => `
             <label class="ni-title">
-              <input type="radio" name="ni-title" value="${t.index}"
+              <input type="radio" name="ni-title-${j.id}" value="${t.index}"
                      ${t.index === j.chosen_title ? "checked" : ""}>
               <span class="ni-dur">${esc(duration(t.seconds))}</span>
               <span class="ni-name">${esc(t.name || `Title ${t.index}`)}</span>
@@ -1529,21 +1574,29 @@ function ripOptions() {
     <div class="ropt">
       <div class="ropt-head">
         <span class="ropt-k">${icon("hard-drive")} Each rip goes</span>
-        <button class="btn sm" id="ar-speedtest"
-                title="Measures your card and says which of these suits it">Test my card</button>
+        ${container ? "" : `<button class="btn sm" id="ar-speedtest"
+                title="Measures your card and says which of these suits it">Test my card</button>`}
         <select id="ar-route" title="Applies to every rip, automatic or started by hand">
           ${opt("direct", "straight to your library", s.transfer_mode)}
-          ${opt("auto", "onto the card first, then sent", s.transfer_mode)}
+          ${opt("auto", container ? "to the staging folder first, then sent"
+                                  : "onto the card first, then sent", s.transfer_mode)}
         </select>
       </div>
       <p class="ropt-why">${
-        direct
+        container
+          ? (direct ? `Each file is made in a hidden folder inside your library and moved into
+                       place when it's whole.`
+                    : `The rip is finished in the staging folder before anything is sent, so
+                       that folder needs room for a whole disc.`)
+          : direct
           ? `No size limit, so a Blu-ray fits whatever card you have, and the card stops
              wearing out.${card.write_mbs
                ? ` Yours writes at about <b>${esc(String(card.write_mbs))} MB/s</b>.` : ""}`
           : `The rip is safe on the card before anything is sent, so a network that drops
              mid-disc costs a re-send rather than a re-rip.`}</p>
-      ${!lib.mounted && direct ? `<p class="ropt-warn">${icon("triangle-exclamation")}
+      ${!lib.mounted && direct && container ? `<p class="ropt-warn">
+        ${icon("triangle-exclamation")} <span>${esc(lib.reason || "No library yet.")}</span></p>`
+      : !lib.mounted && direct ? `<p class="ropt-warn">${icon("triangle-exclamation")}
         <span>Your library isn't connected, so rips will stage on the card until it is.
         <button class="btn tiny" data-remount>Reconnect</button>
         <span class="test-out" data-remount-out></span></span></p>` : ""}
@@ -1939,10 +1992,15 @@ settingsPages.library = async (s) => {
           : lib.mounted
             ? `${icon("circle-check", "ok")} Mounted at <code>${esc(lib.mount)}</code>,
                so <b>Straight to your library</b> works for this one.`
-            : `${icon("circle-info")} <b>Not connected.</b> Rips will finish on the
-               SD card and be copied across afterwards — nothing is lost, it is just
-               slower and uses card space. Nothing here needs changing.
+            : container ? `${icon("circle-info")} ${esc(lib.reason || "")}`
+            : `${icon("circle-info")} <b>Not connected.</b> ${lib.reason
+                 ? `${esc(lib.reason)} Until then, rips finish on the SD card and are
+                    copied across afterwards, so nothing is lost.`
+                 : `Rips will finish on the SD card and be copied across afterwards —
+                    nothing is lost, it is just slower and uses card space.`}
                <button class="btn tiny" data-remount>Reconnect</button>
+               ${lib.reason ? `<a class="btn tiny" href="/api/system/diagnostics"
+                  download>Download diagnostics</a>` : ""}
                <span class="test-out" data-remount-out></span>`}
         </div>
       </div>`;
@@ -1966,6 +2024,7 @@ settingsPages.library = async (s) => {
 
     <div class="section"><h2>Shares
       <span class="grow"></span>
+      ${container ? `<button class="btn" id="add-folder">Add a folder</button>` : ""}
       <button class="btn" id="add-share">Add a share</button></h2>
       <div>
       ${shares.length ? `<div class="shares">${shares.map(sh => `
@@ -1973,8 +2032,8 @@ settingsPages.library = async (s) => {
           <div class="grow">
             <div class="t">${esc(sh.name)} ${
               sh.is_default ? '<span class="badge ok">default</span>' : ""}</div>
-            <div class="s">//${esc(sh.host)}/${esc(sh.path)}
-              · ${sh.username ? `as ${esc(sh.username)}` : "as a guest"}
+            <div class="s">${esc(destPath(sh))}
+              · ${isFolder(sh) ? "a folder on this computer" : sh.username ? `as ${esc(sh.username)}` : "as a guest"}
               · last verified ${ago(sh.verified_at)}</div>
           </div>
           ${sh.is_default ? "" : `<button class="btn" data-default-share="${sh.id}"
@@ -2016,13 +2075,56 @@ settingsPages.library = async (s) => {
     </div></div>${saveBar()}`;
 };
 
+function isFolder(share) {
+  return !!(container && share.host === "local");
+}
+
 /* The full path a destination adds up to. Shown under the two fields because "share"
    and "folder" are only meaningful together, and because seeing the whole thing is how
    somebody notices they have typed the share name into the folder box. */
 function destPath(share, folder) {
   const parts = [String(share.path || "").replace(/^\/+|\/+$/g, ""),
                  String(folder || "").replace(/^\/+|\/+$/g, "")].filter(Boolean);
+  if (isFolder(share))
+    return [container.library, ...parts.join("/").split("/").slice(1)].join("/");
   return `//${share.host}/${parts.join("/")}`;
+}
+
+/* A mapped folder as the library: the container's answer to picking a share. Drawn by
+   the wizard and by Settings, so it is written once. */
+function folderForm(id) {
+  const root = container.library;
+  return `<p class="muted">${container.library_mapped
+      ? `The folder you mapped to <code>${esc(root)}</code>. Films, television and music
+         each get their own folder inside it.`
+      : `Nothing is mapped to <code>${esc(root)}</code> yet. Add a folder from this computer
+         at that path in the container's settings, then start it again.`}</p>
+    <label class="f"><span>Folder inside it</span>
+      <input id="${id}-folder" placeholder="optional — leave empty to use all of it"></label>
+    <div class="btn-row"><button class="btn primary" id="${id}-folder-go">Test and use</button></div>
+    <div id="${id}-folder-res"></div>`;
+}
+
+function bindFolderForm(id, saved) {
+  const go = $(`#${id}-folder-go`);
+  if (!go) return;
+  go.onclick = async () => {
+    const out = $(`#${id}-folder-res`);
+    go.disabled = true;
+    try {
+      const r = await api.post("/api/shares",
+        { host: "local", share: "library", path: $(`#${id}-folder`).value.trim() });
+      out.innerHTML = `<div class="result ok"><b>The folder works</b>
+        Wrote a file to ${esc(r.test.target)}, read it back and deleted it.</div>`;
+      toast("Folder saved", "ok");
+      saved();
+      return;
+    } catch (e) {
+      out.innerHTML = `<div class="result bad"><b>That didn't work</b>
+        <div class="why">${esc(e.message)}</div></div>`;
+    }
+    go.disabled = false;
+  };
 }
 
 /* Full-disc backup's one moving part: the DVD half needs tools MakeMKV does not provide.
@@ -2122,7 +2224,7 @@ function musicToolsLine(t) {
 /* Ripping — what comes off the disc, and how it gets out. */
 settingsPages.ripping = async (s) => {
   let tools = null, cdTools = null;
-  if (s.rip_mode === "backup") {
+  if (s.rip_mode === "backup" || s.rip_mode === "both") {
     try { tools = await api.get("/api/backup/tools"); } catch (e) { tools = null; }
   }
   let formats = [];
@@ -2178,14 +2280,31 @@ settingsPages.ripping = async (s) => {
         ${opt("main", "Main title (default)", s.rip_mode)}
         ${opt("all", "All titles", s.rip_mode)}
         ${opt("backup", "Full disc backup", s.rip_mode)}
+        ${opt("both", "Main title and full disc backup", s.rip_mode)}
       </select>
       <span class="help"><b>Full disc backup</b> keeps the whole disc instead of one
         film file: a <code>VIDEO_TS</code> or <code>BDMV</code> folder with the menus,
         extras and every audio track, decrypted, so it plays from the folder and can be
         made into an ISO later. It lands where the film would have, in
         <code>Movies/Film (Year)/</code>. Expect the size of the disc itself: around
-        4–8 GB for a DVD, 25–50 GB for a Blu-ray.</span>
+        4–8 GB for a DVD, 25–50 GB for a Blu-ray. <b>Main title and full disc backup</b>
+        makes both from one insert: the film or season first, then the whole disc, and
+        ejects at the end. It reads the disc twice, so allow about double the time.</span>
       <div class="btn-row" id="backup-tools">${backupToolsLine(tools)}</div></label>
+    <label class="f"><span>Save a full disc backup as</span>
+      <select data-set="backup_format">
+        ${opt("folder", "A folder (default)", s.backup_format || "folder")}
+        ${opt("iso", "One ISO file", s.backup_format || "folder")}
+      </select>
+      <span class="help">An ISO is one tidy file that opens in VLC, Kodi or Jellyfin with
+        its menus. It's packed after the disc is out, which needs room for the disc twice
+        over while it works and adds roughly the time of another copy.</span></label>
+    <label class="f"><span>Folder for backups made alongside an MKV</span>
+      <input data-set="backup_folder" value="${esc(s.backup_folder || "")}"
+             placeholder="Disc Backups">
+      <span class="help">On your films share, outside the films folder, so your media
+        server doesn't list the film twice. Only for <b>Main title and full disc
+        backup</b>.</span></label>
     <label class="f"><span>Minimum title length (seconds)</span>
       <input type="number" data-set="min_title_seconds" value="${s.min_title_seconds}">
       <span class="help">Filters menus and logo stings.</span></label>
@@ -2233,6 +2352,13 @@ settingsPages.ripping = async (s) => {
         "From TVmaze, which needs no account. Off gives you correctly numbered files "
         + "with no names — Plex and Jellyfin still match those perfectly, because they "
         + "match on the numbers.")}
+    <label class="f"><span>TMDB API key</span>
+      <input data-set="tmdb_api_key" type="password" value="${esc(s.tmdb_api_key || "")}"
+             placeholder="optional">
+      <span class="help">Numbers and names episodes the way TMDB does, which is what Jellyfin
+        and Plex read by default. TVmaze can count a show differently: it splits a
+        feature-length opener into two episodes, and then every later number is one off.
+        Without a key, TVmaze is used.</span></label>
     <label class="f"><span>Specials go in</span>
       <select data-set="tv_specials_folder">
         ${opt("Season 00", "Season 00 (default)", s.tv_specials_folder)}
@@ -2272,20 +2398,26 @@ settingsPages.ripping = async (s) => {
 
   <div class="section"><h2>Tracks
     <span class="grow"></span>
-    <span class="badge">Biggest effect on file size</span></h2><div>
+    <span class="badge warn">Not working yet</span></h2><div>
+    <p class="muted">For films and TV saved as MKV. A full disc backup keeps everything.</p>
     <label class="f"><span>Audio languages</span>
-      <input data-set="audio_languages" data-list value="${esc((s.audio_languages || []).join(", "))}">
-      <span class="help">Comma separated ISO codes, e.g. eng, fra.</span></label>
+      <input data-set="audio_languages" data-list placeholder="All languages"
+             value="${esc((s.audio_languages || []).join(", "))}">
+      <span class="help">Leave it empty to keep every language, or list the ones you want:
+        <code>eng, fra</code> or <code>English, French</code>. A disc with none of them keeps
+        all its audio.</span></label>
     <label class="f"><span>Subtitle languages</span>
-      <input data-set="subtitle_languages" data-list value="${esc((s.subtitle_languages || []).join(", "))}"></label>
+      <input data-set="subtitle_languages" data-list placeholder="All languages"
+             value="${esc((s.subtitle_languages || []).join(", "))}">
+      <span class="help">The same, or <code>none</code> for no subtitles.</span></label>
     ${sw("keep_forced_subtitles", "Keep forced subtitles", s.keep_forced_subtitles,
-        "The subtitles for alien or foreign dialogue. Almost always wanted.")}
+        "The subtitles for alien or foreign dialogue. Almost always wanted. Kept in your audio languages too.")}
     ${sw("keep_commentary", "Keep commentary tracks", s.keep_commentary,
-        "Keeping every language and commentary can roughly double file size.")}
+        "Off leaves out the tracks a disc marks as commentary. Many discs don't mark theirs, and those stay.")}
   </div></div>
 
   <div class="section"><h2>Transfer</h2><div>
-    ${sw("cool_running", "Keep the box cool while ripping", s.cool_running !== false,
+    ${container ? "" : sw("cool_running", "Keep the box cool while ripping", s.cool_running !== false,
         "Small boards run hot when ripping, and some (the Orange Pi Zero 2W among them) "
         + "never slow themselves down. While a disc is being read, this holds the CPU "
         + "at a lower speed on two cores — which doesn't slow a rip, because the drive "
@@ -2295,11 +2427,15 @@ settingsPages.ripping = async (s) => {
     <label class="f"><span>Mode</span>
       <select data-set="transfer_mode">
         ${opt("direct", "Straight to your library (recommended)", s.transfer_mode)}
-        ${opt("auto", "Onto the card first, then sent", s.transfer_mode)}
+        ${opt("auto", container ? "To the staging folder first, then sent"
+                                : "Onto the card first, then sent", s.transfer_mode)}
         ${opt("burst", "Always burst", s.transfer_mode)}
         ${opt("stream", "Always stream", s.transfer_mode)}
       </select>
-      <span class="help"><b>Straight to your library</b> writes the film to your share
+      <span class="help">${container ? `<b>Straight to your library</b> makes each file in
+        a hidden folder inside your library and moves it into place when it's whole. It
+        works for a mapped folder. A network share always goes through the staging folder,
+        which then needs room for a whole disc.` : `<b>Straight to your library</b> writes the film to your share
         as it comes off the disc, so nothing is staged on the card. On the reference
         board that is about <b>18 MB/s against the card's 9.4</b> — so it is roughly
         twice as fast — and it removes the card as a size limit, which is the only
@@ -2311,7 +2447,7 @@ settingsPages.ripping = async (s) => {
         <br><br>The trade: the rip needs the network for its whole length rather than
         only at the end, and there is one copy rather than two, so verification checks
         the size rather than hashing. <b>Onto the card first</b> is the answer if your
-        NAS sleeps, your Wi-Fi is patchy, or you want deep verification.</span></label>
+        NAS sleeps, your Wi-Fi is patchy, or you want deep verification.`}</span></label>
     <label class="f"><span>Verify after transfer</span>
       <select data-set="verify_mode">
         ${opt("quick", "Quick — check the size", s.verify_mode)}
@@ -2412,8 +2548,112 @@ function channelRow(c, on, summary, body) {
   </div>`;
 }
 
+/* MQTT is not a fifth channel, which is why it is not in the list above. A channel is
+   told that something happened; a broker is told what the box is doing, all the time,
+   and decides for itself what that is worth. It also talks back -- two commands --
+   which no channel does. So it gets its own section and its own state badge: "set up"
+   is not the interesting fact about a connection that is supposed to stay open. */
+function mqttSection(s, m) {
+  const badge = !m.available ? ["bad", "library missing"]
+    : !m.enabled ? ["", "off"]
+    : m.connected ? ["ok", "connected"]
+    : ["warn", "not connected"];
+  const note = !m.available
+    ? `<p class="ropt-warn">${icon("triangle-exclamation")}<span>The MQTT library isn't
+        installed on this box, so nothing can be published. Installing an update from
+        <a href="#/system/updates">System → Updates</a> fetches it.</span></p>`
+    : (m.enabled && !m.connected && m.error)
+      ? `<p class="ropt-warn">${icon("triangle-exclamation")}<span>${esc(m.error)}
+          Riparr keeps trying by itself.</span></p>`
+      : "";
+  // Rows, so the columns line up whatever the base topic is. The same list is in
+  // mqtt.py's docstring and in the settings reference; a new topic goes in all three.
+  const row = ([t, d]) => (t ? `${m.base_topic}/${t}` : "").padEnd(m.base_topic.length + 29) + d;
+  const topics = [
+    ["availability", "online | offline"],
+    ["job/state", "idle | queued | identifying | ripping | done |"],
+    ["", "transferring | verifying | needs_input | failed"],
+    ["job/title", "what is being ripped"],
+    ["job/progress", "0–100, through the current stage (0 idle, 100 done)"],
+    ["job/attributes", "JSON: id, kind, phase, eta, error"],
+    ["autorip/state", "ON | OFF"],
+    ["drive/detected", "ON | OFF"],
+    ["drive/disc_present", "ON | OFF"],
+    ["drive/disc_type", "dvd | bluray | uhd | cd"],
+    ["drive/attributes", "JSON: vendor, model, tray, label"],
+    ["system/health", "ok | warning | error"],
+    ["system/attributes", "JSON: what is wrong"],
+    ["system/cpu_temperature", "°C"],
+    ["storage/free, /total", "GiB on the card"],
+    ["library/state", "ready | error | not_configured"],
+    ["library/free", "GiB on the share"],
+    ["library/attributes", "JSON: which share, what is wrong"],
+    ["network/connected", "ON | OFF"],
+    ["network/ssid, /signal, /ip", "the Wi-Fi link"],
+    ["update/available", "ON | OFF"],
+    ["update/state", "JSON: installed_version, latest_version"],
+  ].map(row).join("\n")
+    + "\n\nCommands (retained messages are ignored):\n"
+    + [["autorip/set", "ON | OFF"], ["drive/eject", "anything"]].map(row).join("\n");
+
+  return `
+  <div class="section"><h2>MQTT
+    <span class="grow"></span>
+    <span class="badge ${badge[0]}">${badge[1]}</span></h2><div>
+    <p class="muted">Publishes what the box is doing to an MQTT broker, continuously —
+      the job and its progress, the disc in the tray, health, temperature, free space,
+      the network — and listens for two commands: turn Auto Rip on or off, and eject.
+      With discovery on, Home Assistant finds all of it by itself as one device.</p>
+    ${note}
+    ${sw("mqtt_enabled", "Publish to an MQTT broker", s.mqtt_enabled,
+         "Nothing is sent until this is on and a broker is named below.")}
+    <div class="grid2" style="margin-top:14px">
+      <label class="f"><span>Broker</span>
+        <input data-set="mqtt_host" value="${esc(s.mqtt_host || "")}" placeholder="homeassistant.local">
+        <span class="help">A name or an IP address, without <code>mqtt://</code>.</span></label>
+      <label class="f"><span>Port</span>
+        <input data-set="mqtt_port" type="number" value="${esc(String(s.mqtt_port ?? 1883))}">
+        <span class="help">1883 normally, 8883 with TLS.</span></label>
+      <label class="f"><span>Username</span>
+        <input data-set="mqtt_username" value="${esc(s.mqtt_username || "")}" autocomplete="off"></label>
+      <label class="f"><span>Password</span>
+        <input data-set="mqtt_password" type="password" value="${esc(s.mqtt_password || "")}"
+               autocomplete="new-password"></label>
+    </div>
+    ${sw("mqtt_tls", "Use TLS", s.mqtt_tls, "Encrypts the connection. The broker has to offer it on the port above.")}
+    ${sw("mqtt_tls_insecure", "Accept a self-signed certificate", s.mqtt_tls_insecure,
+         "Only with TLS on. Still encrypted, but the broker's identity is not checked.")}
+    <label class="f" style="margin-top:14px"><span>Base topic</span>
+      <input data-set="mqtt_base_topic" value="${esc(s.mqtt_base_topic || "")}"
+             placeholder="${esc(m.default_base_topic || m.base_topic)}">
+      <span class="help">Everything is published beneath this. Leave it empty for
+        <code>${esc(m.default_base_topic || m.base_topic)}</code>. If you run more than one box on the same broker,
+        change the topic so each has its own.</span></label>
+    ${sw("mqtt_discovery", "Home Assistant discovery", s.mqtt_discovery,
+         "Announces the box to Home Assistant.")}
+    <label class="f"><span>Discovery prefix</span>
+      <input data-set="mqtt_discovery_prefix" value="${esc(s.mqtt_discovery_prefix || "homeassistant")}">
+      <span class="help">Home Assistant's default is <code>homeassistant</code>. Change
+        it only if you changed it there.</span></label>
+    <label class="f"><span>Show "done" for (seconds)</span>
+      <input data-set="mqtt_done_seconds" type="number" min="0" step="1"
+             value="${esc(String(s.mqtt_done_seconds ?? 600))}">
+      <span class="help">After a rip finishes the job state reads <code>done</code> this long,
+        then <code>idle</code>. Inserting a new disc ends it sooner. 0 goes straight to
+        <code>idle</code>.</span></label>
+    ${testRow("mqtt", "Save and test the connection", "/api/mqtt/test", "Connecting…")}
+    <details class="mqtt-topics"><summary>Topics</summary>
+      <p class="muted">All retained, so a client sees the current state the moment it
+        subscribes. A value with nothing to report is <code>None</code>.</p>
+      <code class="block">${esc(topics)}</code>
+    </details>
+  </div></div>`;
+}
+
 settingsPages.connect = async (s) => {
-  const n = await api.get("/api/notifications");
+  // Older servers have no /api/mqtt; the page must still draw without it.
+  const [n, mq] = await Promise.all([
+    api.get("/api/notifications"), api.get("/api/mqtt").catch(() => null)]);
   const on = new Set(n.enabled || []);
   const ch = n.configured || {};
   const live = Object.values(ch).filter(Boolean).length;
@@ -2549,7 +2789,13 @@ settingsPages.connect = async (s) => {
         trigger; in n8n, a Webhook node; anywhere else, whatever you already use.</li>
       <li><b>Paste it below and send a test.</b> The body looks like this:
         <code class="block">{"event":"done","title":"Arthur Christmas",
-"body":"Ripped and verified","hostname":"riparr"}</code></li>
+"body":"Ripped and verified. It's in your library at …","hostname":"riparr",
+"job":{"id":12,"type":"movie","title":"Arthur Christmas","year":2011,
+"season":null,"disc":"bluray","disc_label":"ARTHUR_CHRISTMAS",
+"share":"//nas/Media","path":"Movies/Arthur Christmas (2011)/….mkv",
+"files":["Movies/Arthur Christmas (2011)/….mkv"]}}</code>
+        <code>job</code> comes with <code>done</code> only. Its paths are inside the
+        share, so put your own mount point in front of them.</li>
       <li><b>Events are the ones ticked at the top of this page.</b> <code>event</code>
         is one of <code>${n.events.map(e => e.key).join("</code>, <code>")}</code>.</li>
     </ol>
@@ -2587,17 +2833,20 @@ settingsPages.connect = async (s) => {
     </div>
   </div></div>
 
+  ${mq ? mqttSection(s, mq) : ""}
+
   <div class="section"><h2>Handoff</h2><div>
-    <p class="muted">Not a notification: this is where finished files go <i>next</i>.
-      Riparr does not transcode — a board this size would take days and the result
-      would be poor — so if you run something that does, write the rip where it is
-      watching for work instead of straight into your library.</p>
-    <label class="f" style="margin-top:14px"><span>Watch folder</span>
-      <input data-set="watch_folder" value="${esc(s.watch_folder)}" placeholder="/Media/_incoming">
-      <span class="help">A path on your library share. Tdarr and Unmanic both work this
-        way: they pick the file up, transcode it, and put the result wherever they are
-        configured to. Leave this empty to write straight to the folders on the
-        <a href="#/settings/library">Library</a> page.</span></label>
+    <p class="muted">Riparr does not transcode — a board this size would take days and
+      the result would be poor. A faster machine can take over in one of two ways, and
+      neither needs anything installed on the box.</p>
+    <ul class="steps">
+      <li><b>A watched folder.</b> On the <a href="#/settings/library">Library</a> page,
+        make the folder films or shows go to the one Tdarr, Unmanic or FileFlows is
+        watching. A file only appears there once it is complete.</li>
+      <li><b>The webhook above.</b> <i>A rip finished</i> says which files were written
+        and where, so a listener on the other machine can start HandBrake or FFmpeg on
+        exactly those.</li>
+    </ul>
   </div></div>${saveBar()}`;
 };
 
@@ -2696,9 +2945,11 @@ async function followSites(keyTopic) {
 
 /* Save first, then send. A test button that tests the values already stored rather
    than the ones on screen answers a question nobody asked. */
-function testRow(channel) {
-  return `<div class="btn-row"><button class="btn" data-test-notify="${channel}">
-    Save and send a test</button><span class="test-out" id="test-${channel}"></span></div>`;
+function testRow(channel, label = "Save and send a test",
+                 url = "/api/notifications/test", doing = "Sending…") {
+  return `<div class="btn-row"><button class="btn" data-test-notify="${channel}"
+    data-test-url="${url}" data-test-doing="${doing}">
+    ${label}</button><span class="test-out" id="test-${channel}"></span></div>`;
 }
 
 /* Network — every network the box will join, in the order it should try them.
@@ -2709,6 +2960,9 @@ function testRow(channel) {
    phone's has been since about 2007, and wpa_supplicant joins the best one it can
    see. */
 settingsPages.network = async (s) => {
+  if (container) return `<div class="section"><h2>Network</h2><div>
+    <p class="muted">Riparr is running in a container, so it uses the network of the
+      computer it runs on. There is nothing to set here.</p></div></div>`;
   const w = await api.get("/api/wifi");
   // Clamped for display only -- the value is validated server-side too. Without this a
   // half-typed "" in the box makes the derived ladder read "reconnects at NaN".
@@ -2972,8 +3226,67 @@ async function followWifiApply(quiet = false) {
   }
 }
 
+/* A file of the user's own. Riparr neither ships one nor says where to find one. */
+function keydbRow(kd) {
+  const has = kd.present
+    ? `${icon("circle-check", "ok")} <b>${Number(kd.discs).toLocaleString()}</b>
+       disc${kd.discs === 1 ? "" : "s"}, ${(kd.bytes / 1e6).toFixed(1)} MB, added ${esc(ago(kd.at))}`
+    : "None. Most people never need one.";
+  return `
+      <div class="f" id="keydb-row" style="margin-top:16px"><span>KEYDB.cfg</span>
+        <div class="grow"><div class="keydb-has">${has}</div>
+          <div class="btn-row">
+            <button class="btn" id="keydb-pick">${kd.present ? "Replace" : "Upload"} KEYDB.cfg</button>
+            ${kd.present ? `<button class="btn" id="keydb-del">Remove</button>` : ""}
+            <input type="file" id="keydb-file" class="hidden">
+          </div>
+          <div id="keydb-res"></div>
+          <span class="help">For 4K discs. MakeMKV looks up what it needs online, and uses
+            this file when it can't. If you have a KEYDB.cfg of your own, put it here and
+            it's used from the next disc on. Riparr doesn't supply one.</span></div></div>`;
+}
+
+function wireKeydb() {
+  const row = $("#keydb-row"), file = $("#keydb-file");
+  if (!row) return;
+  const redraw = (kd) => { row.outerHTML = keydbRow(kd); wireKeydb(); };
+  $("#keydb-pick").onclick = () => file.click();
+  file.onchange = async () => {
+    const f = file.files[0];
+    if (!f) return;
+    // Checked on the box as well, but it hangs up partway, which only reads as an error.
+    if (f.size > 128 * 2 ** 20) {
+      $("#keydb-res").innerHTML = `<div class="result bad"><b>${esc(f.name)} is far bigger
+        than a KEYDB.cfg gets. Check it's the right one.</b></div>`;
+      file.value = "";
+      return;
+    }
+    $("#keydb-res").innerHTML =
+      `<div class="result busy"><span class="spin"></span>Sending ${esc(f.name)}…</div>`;
+    try {
+      // The file is the body. No FormData: the box writes it to disk as it arrives.
+      const r = await fetch("/api/makemkv/keydb",
+        { method: "PUT", body: f, headers: REQUEST_HEADERS });
+      const d = await r.json();
+      if (!r.ok) throw new Error(d.detail || "The upload failed.");
+      redraw(d);
+      toast("MakeMKV will use it from the next disc on.", "ok");
+    } catch (e) {
+      $("#keydb-res").innerHTML = `<div class="result bad"><b>${esc(e.message)}</b></div>`;
+      file.value = "";
+    }
+  };
+  const del = $("#keydb-del");
+  if (del) del.onclick = async () => {
+    if (!confirm("Remove KEYDB.cfg from the box?")) return;
+    try { redraw(await api.del("/api/makemkv/keydb")); }
+    catch (e) { toast(e.message, "bad"); }
+  };
+}
+
 settingsPages.general = async (s) => {
-  const mk = await api.get("/api/makemkv");
+  const [mk, kd] = await Promise.all([api.get("/api/makemkv"),
+                                      api.get("/api/makemkv/keydb")]);
   const st = mk.status;
   state.mkKeyTopic = mk.key_topic;
   const expiringSoon = st.days_left != null && st.days_left < 8;
@@ -3022,6 +3335,7 @@ settingsPages.general = async (s) => {
       ${sw("auto_renew_beta_key", "Renew the beta key automatically", s.auto_renew_beta_key !== false,
           "When the free beta key runs out, put in the new one GuinpinSoft publishes. "
           + "A bought key is never changed.")}
+      ${keydbRow(kd)}
     </div></div>
 
     ${sitesPanel(mk)}
@@ -3129,14 +3443,15 @@ systemPages.status = async () => {
   state.status = st;
   const sys = st.system, m = st.makemkv, s = st.storage;
 
-  const health = healthMessages(st);
+  // Derived by the server (system.health), which MQTT reads too. Plain text: escape it.
+  const health = st.health || [];
   const healthRows = health.length
     ? health.map(h => `<tr>
         <td class="stat">${icon(h.level === "bad" ? "circle-exclamation" : "triangle-exclamation",
                                 h.level === "bad" ? "bad" : "warn")}</td>
-        <td>${h.message}</td>
+        <td>${esc(h.message)}</td>
         <td class="act">${h.href
-          ? `<a class="icon-btn" href="${h.href}" title="${esc(h.action || "Fix")}"
+          ? `<a class="icon-btn" href="${esc(h.href)}" title="${esc(h.action || "Fix")}"
                >${icon("gears")}</a>` : ""}</td></tr>`).join("")
     : `<tr><td class="stat">${icon("circle-check", "ok")}</td>
          <td colspan="2">No issues. Everything Riparr can check is working.</td></tr>`;
@@ -3161,12 +3476,12 @@ systemPages.status = async () => {
         ${sys.board ? `<div class="k">Prepared as</div><div class="v">${esc(sys.board)}</div>` : ""}
         <div class="k">Operating system</div><div class="v">${esc(sys.os)}</div>
         <div class="k">Kernel</div><div class="v">${esc(sys.kernel || "—")}</div>
-        <div class="k">Mode</div><div class="v">${sys.mock ? "Development (simulated)" : "Appliance"}</div>
+        <div class="k">Mode</div><div class="v">${sys.mock ? "Development (simulated)" : container ? "Container" : "Appliance"}</div>
         <div class="k">Memory</div><div class="v">${sys.memory_used_mb} of ${sys.memory_total_mb} MB</div>
-        <div class="k">Temperature</div><div class="v">${sys.cpu_temp_c ?? "—"} °C${
+        ${container ? "" : `<div class="k">Temperature</div><div class="v">${sys.cpu_temp_c ?? "—"} °C${
           (sys.thermal || {}).state && sys.thermal.state !== "normal"
             ? ` <span class="muted">— ${esc(sys.thermal.state)}, CPU at ${sys.thermal.max_mhz} MHz</span>` : ""}
-          ${sys.throttled ? '<span class="badge warn">throttled</span>' : ""}</div>
+          ${sys.throttled ? '<span class="badge warn">throttled</span>' : ""}</div>`}
         <div class="k">Uptime</div><div class="v">${uptime(sys.uptime_seconds)}</div>
       </div>
     </div>
@@ -3226,16 +3541,16 @@ systemPages.status = async () => {
     </div>
 
     <div class="section"><h2>Network</h2>
-      <div class="kv">
+      <div class="kv">${container ? "" : `
         <div class="k">Wi-Fi</div><div class="v">${st.wifi.ssid
           ? `${esc(st.wifi.ssid)}${st.wifi.band ? ` <span class="muted">· ${esc(st.wifi.band)} GHz</span>` : ""}`
           : "offline"}</div>
         <div class="k">Signal</div><div class="v">${st.wifi.signal == null ? "—"
           : `${signalBars(st.wifi.signal)} ${st.wifi.signal}%`}</div>
         <div class="k">Address</div><div class="v">${esc(st.wifi.ip || "—")}</div>
-        <div class="k">Hostname</div><div class="v">${esc(st.hostname)}.local</div>
+        <div class="k">Hostname</div><div class="v">${esc(st.hostname)}.local</div>`}
         <div class="k">Share</div><div class="v">${st.share
-          ? `//${esc(st.share.host)}/${esc(st.share.path)}` : "not configured"}</div>
+          ? esc(destPath(st.share)) : "not configured"}</div>
       </div>
     </div>
 
@@ -3251,69 +3566,6 @@ systemPages.status = async () => {
     </div>`;
 };
 
-/* Health is derived here rather than server-side because every message needs a link to
-   the screen that fixes it, and only the client knows the routes. */
-function healthMessages(st) {
-  const out = [];
-
-  /* The clock goes first, because it invalidates several of the messages below it.
-     This board has no RTC and D4 says the power gets pulled, so an unsynchronised
-     boot is routine rather than exotic -- and every "N days left" and "3 hours ago"
-     in the interface is a subtraction against it. */
-  const clk = st.clock;
-  if (clk && !clk.plausible)
-    out.push({ level: "bad", message: `The system clock reads ${
-      new Date(clk.now * 1000).toLocaleString()}, which can't be right. Dates and key
-      expiry are meaningless until it syncs — check this box can reach the internet.`,
-      href: "#/settings/network", action: "Network settings" });
-  else if (clk && clk.synced === false)
-    out.push({ level: "warn", message: "The clock hasn't synchronised with a time "
-      + "server yet, so dates may be slightly out.",
-      href: "#/system/status", action: "Details" });
-
-  const m = st.makemkv;
-  if (!m.installed)
-    out.push({ level: "bad", message: "MakeMKV is not installed, so no disc can be read.",
-               href: "#/settings/general", action: "Install MakeMKV" });
-  else if (m.days_left != null && st.clock && !st.clock.plausible)
-    out.push({ level: "warn", message: "Riparr can't tell whether the MakeMKV key is "
-      + "still valid, because the clock is wrong.",
-      href: "#/settings/general", action: "Update the key" });
-  else if (m.days_left != null && m.days_left <= 0)
-    out.push({ level: "bad", message: "The MakeMKV key has expired. Rips will fail until it is replaced.",
-               href: "#/settings/general", action: "Update the key" });
-  else if (m.key_stale)
-    out.push({ level: "warn", message: "A newer MakeMKV key has been published — the one "
-      + "on this box is older and may already have lapsed.",
-      href: "#/settings/general", action: "Update the key" });
-  else if (m.days_left != null && m.days_left <= (state.settings?.warn_key_days ?? 7))
-    out.push({ level: "warn", message: `The MakeMKV key expires in ${m.days_left} day(s).`,
-               href: "#/settings/general", action: "Update the key" });
-
-  if (!st.drives || !st.drives.length)
-    out.push({ level: "bad", message: `No optical drive detected — ${
-      esc((st.optical && st.optical.summary) || "nothing is on the USB bus")}.`,
-      href: "#/system/status", action: "Details" });
-
-  if (!st.share)
-    out.push({ level: "warn", message: "No network share configured, so finished rips have nowhere to go.",
-               href: "#/settings/library", action: "Add a share" });
-
-  if (!st.wifi.connected)
-    out.push({ level: "bad", message: "Wi-Fi is not connected.",
-               href: "#/settings/network", action: "Network settings" });
-
-  if (st.storage.dedicated === false)
-    out.push({ level: "warn", message: "Rips are staged on the system filesystem, not a dedicated partition.",
-               href: "#/system/status", action: "Details" });
-
-  if (st.storage.mode === "degraded")
-    out.push({ level: "warn", message: "Not enough free space to rip safely.",
-               href: "#/system/status", action: "Details" });
-
-  return out;
-}
-
 /* Riparr is two halves, and only one of them can update itself. The half in
    /opt/riparr the service replaces on its own; the half in /etc/systemd/system it
    cannot touch, because it runs unprivileged with NoNewPrivileges=yes.
@@ -3324,7 +3576,7 @@ function healthMessages(st) {
    of fault that can only be found by a user, weeks later, from a misleading symptom.
    This is the panel that names it instead. */
 function componentsPanel(c) {
-  if (!c || c.mock) return "";
+  if (!c || c.mock || c.container) return "";
   const bad = (c.components || []).filter(x => x.state !== "ok");
 
   if (!bad.length) {
@@ -3474,7 +3726,7 @@ systemPages.updates = async () => {
       <div class="alert ${u.status === "update" ? "warn" : ""}">${esc(u.message || "")}</div>
       <!-- Where the result of pressing Install lands, and stays. -->
       <div id="upd-result" hidden></div>
-      ${!u.can_install && u.status === "update"
+      ${!u.can_install && u.status === "update" && !container
         ? `<p class="muted" style="font-size:13px">Updates install on the appliance
            itself. This process is running in development mode.</p>` : ""}
     </div>
@@ -3540,8 +3792,13 @@ systemPages.logs = async () => {
     <div class="toolbar">
       <button class="tool" id="lg-refresh"><span class="ti">${icon("arrows-rotate")}</span>Refresh</button>
       <button class="tool" id="lg-delete"><span class="ti">${icon("trash-can")}</span>Delete</button>
+      <a class="tool" href="/api/system/diagnostics" download><span class="ti">${icon("download")}</span>Download diagnostics</a>
     </div>
-    <div class="alert">${l.mode === "off"
+    <div class="alert"><b>Asking for help?</b> Send the <b>Download diagnostics</b> file.
+      It has the logs, what happened each time a share tried to connect, and whether
+      this box can reach your NAS. Passwords, keys and tokens are taken out first, and
+      nothing is sent anywhere until you send it.
+      <br><br>${l.mode === "off"
       ? `Log files are turned off. Turn them on under
          <a href="#/settings/general">Settings → General → Log files</a> if somebody
          helping you asks for one. The Events page records what the box does either way.`
@@ -3551,9 +3808,8 @@ systemPages.logs = async () => {
              <a href="#/settings/general">Settings → General → Log files</a>.`
           : `.`}
          <br><code>riparr.txt</code> is the ordinary record; <code>riparr.debug.txt</code>
-         keeps everything and is the one to send if you are asking for help. Each is
-         capped at 1 MB and rotated five times, because every write is a write to the
-         SD card.`}</div>
+         keeps everything. Each is capped at 1 MB and rotated five times, because every
+         write is a write to the SD card.`}</div>
     <div class="section"><h2>Files</h2>
       <table>
         <thead><tr><th>Filename</th><th>Size</th><th>Last Write Time</th>
@@ -3620,14 +3876,15 @@ function renderSidebar(section, sub) {
     let html = `<a class="nav-top ${on ? "on" : ""}" href="${n.href}">
       <span class="ico">${icon(n.icon)}</span>${n.label}${badge}</a>`;
     if (on && n.children) {
-      html += n.children.map(c =>
+      html += n.children.filter(c => !container || c.key !== "network").map(c =>
         `<a class="nav-sub ${c.key === sub ? "on" : ""}" href="${c.href}">${c.label}</a>`).join("");
     }
     return html;
   }).join("") + `<div class="side-foot">
     <div id="side-makemkv"></div>
     <div class="cap">${
-      st ? `${capacityPhrase(st.storage)}<br><span class="muted">${esc(st.hostname)}.local</span>` : ""
+      st ? `${capacityPhrase(st.storage)}${container ? ""
+            : `<br><span class="muted">${esc(st.hostname)}.local</span>`}` : ""
     }</div>
     <div class="side-ver">${st && st.version ? `Riparr ${esc(st.version)}` : ""}</div>
   </div>`;
@@ -3947,8 +4204,8 @@ function wireContent(section, sub) {
     out.textContent = "Saving…";
     try {
       await api.put("/api/settings", collectSettings());
-      out.textContent = "Sending…";
-      const r = await api.post("/api/notifications/test", { channel });
+      out.textContent = b.dataset.testDoing;
+      const r = await api.post(b.dataset.testUrl, { channel });
       out.className = "test-out ok";
       out.textContent = r.message;
     } catch (e) {
@@ -4081,7 +4338,7 @@ function wireContent(section, sub) {
   $$("[data-restore]").forEach(b => b.onclick = async () => {
     const name = b.dataset.restore;
     if (!confirm(`Restore ${name}?\n\nThis overwrites your current settings. `
-                 + `Share passwords are not in a backup and will have to be re-entered.`)) return;
+                 + `Share passwords and the MQTT password are not in a backup and will have to be re-entered.`)) return;
     try {
       const r = await api.post(`/api/system/backups/${encodeURIComponent(name)}/restore`);
       toast(restoreSummary(r), "ok");
@@ -4126,6 +4383,7 @@ function wireContent(section, sub) {
   if (eject) eject.onclick = async () => {
     const r = await api.post("/api/drive/eject");
     toast(r.message, r.ok ? "ok" : "bad");
+    route();                    // the same button now does the opposite; say so
   };
 
   // Offered when the diagnosis says the drive is probably in the socket that cannot
@@ -4158,7 +4416,7 @@ function wireContent(section, sub) {
               ? (changed.verify_mode === "quick"
                    ? "Rips go straight to your library. Deep checking needs two copies, so it's a size check now."
                    : "Rips go straight to your library")
-              : "Rips are cached on the card first", "ok");
+              : container ? "Rips are staged first" : "Rips are cached on the card first", "ok");
       route();
     } catch (e) { toast(e.message, "bad"); }
   };
@@ -4289,8 +4547,18 @@ function wireContent(section, sub) {
     }
   });
 
+  /* Every waiting disc has its own form on the page, and the forms share their ids --
+     three discs held for a name made three #ep-season boxes, and the first disc's
+     button read the third disc's empty one. So each handler looks only inside the
+     form its button sits in. */
+  const inForm = el => {
+    const form = el.closest(".job") || document;
+    return [sel => form.querySelector(sel), sel => [...form.querySelectorAll(sel)]];
+  };
+
   $$("[data-answer]").forEach(b => b.onclick = async () => {
-    const picked = $('input[name="ni-title"]:checked');
+    const [$, $$] = inForm(b);
+    const picked = $('.ni-titles input[type="radio"]:checked');
     const body = { name: ($("#ni-name") || {}).value || "" };
     if (picked) body.title_index = Number(picked.value);
     if (!body.name.trim() && !picked) {
@@ -4307,119 +4575,237 @@ function wireContent(section, sub) {
      the DOM at submit time rather than tracked in a model: the panel is redrawn from
      the server on every poll, so a model would have to be reconciled with it, and the
      reconciliation is more code than the read. */
-  $$("[data-answer-season]").forEach(b => b.onclick = async () => {
-    const rows = $$("#ep-rows .ep-row");
-    const include = [], titles = {}, order = [];
-    rows.forEach(r => {
-      const ti = Number(r.dataset.ti);
-      order.push(ti);
-      if (r.querySelector(".ep-keep").checked) include.push(ti);
-      titles[String(ti)] = r.querySelector(".ep-title").value || "";
-    });
-    if (!include.length) {
-      toast("Tick at least one episode, or skip the disc.", "bad");
-      return;
-    }
-    const season = ($("#ep-season") || {}).value;
-    if (season === "") {
-      toast("Give it a season number — the files need one.", "bad");
-      return;
-    }
-    const picked = ($("#ep-series") || {}).value;
-    const extras = {};
-    $$("#ep-extras .ep-extra").forEach(r => {
-      if (r.querySelector(".ep-keep").checked) {
-        extras[r.dataset.xi] = r.querySelector(".ep-title").value.trim() || "Extra";
-      }
-    });
-    const body = {
-      season: Number(season),
-      first_episode: Number(($("#ep-first") || {}).value || 1),
-      include, order, episode_titles: titles, extras,
-      name: (($("#ep-name") || {}).value || "").trim(),
-    };
-    if (picked) body.series_id = Number(picked);
-    b.disabled = true;
-    try { await api.post(`/api/queue/${b.dataset.answerSeason}/answer`, body); }
-    catch (e) { toast(e.message, "bad"); b.disabled = false; return; }
-    route();
-  });
-
-  /* Reordering is done in the page and renumbered as it goes, so the numbers on screen
-     always describe what would be written if the button were pressed now. Sending a
-     move to the server and redrawing would work too and would cost a round trip per
-     click on a box that is busy reading a disc. */
-  const moveRow = (ti, delta) => {
-    const box = $("#ep-rows");
-    if (!box) return;
-    const rows = $$("#ep-rows .ep-row");
-    const i = rows.findIndex(r => Number(r.dataset.ti) === ti);
-    const to = i + delta;
-    if (i < 0 || to < 0 || to >= rows.length) return;
-    // Keep what the user has typed or unticked: the nodes are moved, not re-rendered.
-    if (delta < 0) box.insertBefore(rows[i], rows[to]);
-    else box.insertBefore(rows[to], rows[i]);
-    renumberRows();
-  };
-  const renumberRows = () => {
-    const seasonRaw = ($("#ep-season") || {}).value;
-    const season = seasonRaw === "" ? null : Number(seasonRaw);
-    let n = Number(($("#ep-first") || {}).value || 1);
-    // A show whose DVD order differs is named by the broadcast number each disc
-    // position holds -- the same mapping the box applies (tv.number_rows).
-    let dvd = {};
-    try { dvd = JSON.parse(($("#ep-rows") || {}).dataset.dvd || "{}"); } catch (e) {}
-    const all = $$("#ep-rows .ep-row");
-    const covered = Object.keys(dvd).length && (() => {
-      let p = n;
-      return all.every(r => {
-        if (!r.querySelector(".ep-keep").checked) return true;
-        const sp = r.querySelector(".ep-title").placeholder.startsWith("Two") ? 2 : 1;
-        const ok = [...Array(sp).keys()].every(k => dvd[p + k]);
-        p += sp;
-        return ok;
+  $$("[data-answer-season]").forEach(b => {
+    const [$, $$] = inForm(b);
+    b.onclick = async () => {
+      const rows = $$("#ep-rows .ep-row");
+      const include = [], titles = {}, order = [];
+      rows.forEach(r => {
+        const ti = Number(r.dataset.ti);
+        order.push(ti);
+        if (r.querySelector(".ep-keep").checked) include.push(ti);
+        // Only names somebody edited. The rest follow the guide, which the box fills in
+        // from the numbers it assigns.
+        const t = r.querySelector(".ep-title");
+        if (t.value !== t.dataset.orig) titles[String(ti)] = t.value || "";
       });
-    })();
-    all.forEach((r, i) => {
-      const keep = r.querySelector(".ep-keep").checked;
-      const span = r.querySelector(".ep-title").placeholder.startsWith("Two") ? 2 : 1;
-      const cell = r.querySelector(".ep-num");
-      r.classList.toggle("dropped", !keep);
-      if (!keep) { cell.textContent = "—"; }
-      else {
-        const a = covered && dvd[n], b = covered && dvd[n + span - 1];
-        cell.textContent = a
-          ? episodeCode({ season: a.season, episode: a.number,
-                          episode_last: b && b.number === a.number + span - 1
-                            ? b.number : a.number })
-          : episodeCode({ season, episode: n, episode_last: n + span - 1 });
-        n += span;
+      if (!include.length) {
+        toast("Tick at least one episode, or skip the disc.", "bad");
+        return;
       }
-      r.querySelector("[data-up]").disabled = i === 0;
-      r.querySelector("[data-down]").disabled = i === all.length - 1;
+      const season = ($("#ep-season") || {}).value;
+      if (season === "") {
+        toast("Give it a season number — the files need one.", "bad");
+        return;
+      }
+      const picked = ($("#ep-series") || {}).value;
+      const specials = {};
+      rows.forEach(r => {
+        if (r.dataset.special && r.querySelector(".ep-keep").checked) {
+          specials[r.dataset.ti] = Number(r.dataset.special);
+        }
+      });
+      const extras = {};
+      $$("#ep-extras .ep-extra").forEach(r => {
+        if (r.querySelector(".ep-keep").checked) {
+          extras[r.dataset.xi] = r.querySelector(".ep-title").value.trim() || "Extra";
+        }
+      });
+      const body = {
+        season: Number(season),
+        first_episode: Number(($("#ep-first") || {}).value || 1),
+        include, order, episode_titles: titles, extras, specials,
+        name: (($("#ep-name") || {}).value || "").trim(),
+      };
+      if (picked) body.series_id = Number(picked);
+      b.disabled = true;
+      try { await api.post(`/api/queue/${b.dataset.answerSeason}/answer`, body); }
+      catch (e) { toast(e.message, "bad"); b.disabled = false; return; }
+      route();
+    };
+
+    /* Reordering is done in the page and renumbered as it goes, so the numbers on screen
+       always describe what would be written if the button were pressed now. Sending a
+       move to the server and redrawing would work too and would cost a round trip per
+       click on a box that is busy reading a disc. */
+    const moveRow = (ti, delta) => {
+      const box = $("#ep-rows");
+      if (!box) return;
+      const rows = $$("#ep-rows .ep-row");
+      const i = rows.findIndex(r => Number(r.dataset.ti) === ti);
+      const to = i + delta;
+      if (i < 0 || to < 0 || to >= rows.length) return;
+      // Keep what the user has typed or unticked: the nodes are moved, not re-rendered.
+      if (delta < 0) box.insertBefore(rows[i], rows[to]);
+      else box.insertBefore(rows[to], rows[i]);
+      renumberRows();
+    };
+    const renumberRows = () => {
+      const seasonRaw = ($("#ep-season") || {}).value;
+      const season = seasonRaw === "" ? null : Number(seasonRaw);
+      let n = Number(($("#ep-first") || {}).value || 1);
+      // A show whose DVD order differs is named by the broadcast number each disc
+      // position holds -- the same mapping the box applies (tv.number_rows).
+      let dvd = {};
+      try { dvd = JSON.parse(($("#ep-rows") || {}).dataset.dvd || "{}"); } catch (e) {}
+      // The season's names by number, so a renumbered row is renamed too. A name you
+      // edited stays (it no longer matches data-orig); the server keeps it the same way.
+      let names = {};
+      try { names = JSON.parse(($("#ep-rows") || {}).dataset.names || "{}"); } catch (e) {}
+      const sameSeason = season === Number(($("#ep-rows") || {}).dataset.season ?? season);
+      const all = $$("#ep-rows .ep-row");
+      const covered = Object.keys(dvd).length && (() => {
+        let p = n;
+        return all.every(r => {
+          if (!r.querySelector(".ep-keep").checked || r.dataset.special) return true;
+          const sp = r.querySelector(".ep-title").placeholder.startsWith("Two") ? 2 : 1;
+          const ok = [...Array(sp).keys()].every(k => dvd[p + k]);
+          p += sp;
+          return ok;
+        });
+      })();
+      all.forEach((r, i) => {
+        const keep = r.querySelector(".ep-keep").checked;
+        const span = r.querySelector(".ep-title").placeholder.startsWith("Two") ? 2 : 1;
+        const cell = r.querySelector(".ep-num");
+        r.classList.toggle("dropped", !keep);
+        if (!keep) { cell.textContent = "—"; }
+        else if (r.dataset.special) {
+          // Outside the numbering: the episodes after it keep their own numbers.
+          cell.textContent = `S00E${String(r.dataset.special).padStart(2, "0")}`;
+        }
+        else {
+          const a = covered && dvd[n], b = covered && dvd[n + span - 1];
+          const input = r.querySelector(".ep-title");
+          const fresh = a ? (a.name || "")
+            : [...Array(span).keys()].map(k => names[n + k] || "").filter(x => x).join(" + ");
+          if (sameSeason && Object.keys(names).length && input.value === input.dataset.orig) {
+            input.value = fresh;
+            input.dataset.orig = fresh;
+          }
+          cell.textContent = a
+            ? episodeCode({ season: a.season, episode: a.number,
+                            episode_last: b && b.number === a.number + span - 1
+                              ? b.number : a.number })
+            : episodeCode({ season, episode: n, episode_last: n + span - 1 });
+          n += span;
+        }
+        r.querySelector("[data-up]").disabled = i === 0;
+        r.querySelector("[data-down]").disabled = i === all.length - 1;
+      });
+    };
+    /* A pilot or unaired episode on a season disc is a special. Counted as an episode it
+       moves every number after it one along -- and the next disc with them. */
+    $$("[data-special]").forEach(b => b.onclick = () => {
+      const r = b.closest(".ep-row");
+      const t = r.querySelector(".ep-title");
+      if (r.dataset.special) {
+        delete r.dataset.special;
+        b.classList.remove("on");
+        if (t.value === t.dataset.orig) { t.value = ""; t.dataset.orig = ""; }
+      } else {
+        const n = prompt("File this title as which special? (Season 00 episode number)", "1");
+        if (n === null) return;
+        if (!/^\d+$/.test(n.trim()) || Number(n) < 1) {
+          toast("A special's number is a whole number from 1.", "bad");
+          return;
+        }
+        r.dataset.special = String(Number(n));
+        b.classList.add("on");
+        // Untouched, the box names it from the guide's Season 00.
+        if (t.value === t.dataset.orig) { t.value = ""; t.dataset.orig = ""; }
+      }
+      renumberRows();
     });
-  };
-  $$("[data-up]").forEach(b => b.onclick = () => moveRow(Number(b.dataset.up), -1));
-  $$("[data-down]").forEach(b => b.onclick = () => moveRow(Number(b.dataset.down), 1));
-  $$("#ep-rows .ep-keep").forEach(c => c.onchange = renumberRows);
-  // The button says what it will do, extras included, so ticking one is visibly taken.
-  const ripLabel = () => {
-    const b = $("[data-answer-season]");
-    if (!b) return;
-    const n = $$("#ep-rows .ep-keep").filter(c => c.checked).length;
-    const x = $$("#ep-extras .ep-keep").filter(c => c.checked).length;
-    b.textContent = `${b.dataset.verb || "Rip"} ${n} episode${n === 1 ? "" : "s"}` +
-      (x ? ` and ${x} extra${x === 1 ? "" : "s"}` : "");
-  };
-  $$("#ep-extras .ep-keep").forEach(c => c.onchange = () => {
-    c.closest(".ep-row").classList.toggle("dropped", !c.checked);
+    $$("[data-up]").forEach(b => b.onclick = () => moveRow(Number(b.dataset.up), -1));
+    $$("[data-down]").forEach(b => b.onclick = () => moveRow(Number(b.dataset.down), 1));
+    $$("#ep-rows .ep-keep").forEach(c => c.onchange = renumberRows);
+    // The button says what it will do, extras included, so ticking one is visibly taken.
+    const ripLabel = () => {
+      const n = $$("#ep-rows .ep-keep").filter(c => c.checked).length;
+      const x = $$("#ep-extras .ep-keep").filter(c => c.checked).length;
+      b.textContent = `${b.dataset.verb || "Rip"} ${n} episode${n === 1 ? "" : "s"}` +
+        (x ? ` and ${x} extra${x === 1 ? "" : "s"}` : "");
+    };
+    $$("#ep-extras .ep-keep").forEach(c => c.onchange = () => {
+      c.closest(".ep-row").classList.toggle("dropped", !c.checked);
+      ripLabel();
+    });
+    $$("#ep-rows .ep-keep").forEach(c => c.addEventListener("change", ripLabel));
     ripLabel();
-  });
-  $$("#ep-rows .ep-keep").forEach(c => c.addEventListener("change", ripLabel));
-  ripLabel();
-  ["ep-season", "ep-first"].forEach(id => {
-    const el = $("#" + id);
-    if (el) el.oninput = renumberRows;
+    /* A different series or season is a different list of names. Fetch it and rename
+       every row nobody has typed into, so the page shows what accepting will file --
+       before this, the box re-fetched them only on accept, and the page kept showing
+       the old show's names. */
+    let guideAsk = 0, guideTimer = null;
+    const refreshGuide = async () => {
+      const box = $("#ep-rows");
+      const sid = ($("#ep-series") || {}).value || (box || { dataset: {} }).dataset.sid;
+      const seasonRaw = ($("#ep-season") || {}).value;
+      if (!box || !sid || seasonRaw === "") return;
+      const ask = ++guideAsk;
+      let g;
+      try {
+        g = await api.get(`/api/tv/guide?series_id=${encodeURIComponent(sid)}` +
+                          `&season=${encodeURIComponent(seasonRaw)}`);
+      } catch (e) { toast(e.message, "bad"); return; }
+      if (ask !== guideAsk || !document.body.contains(box)) return;   // overtaken
+      box.dataset.names = JSON.stringify(g.names || {});
+      box.dataset.dvd = JSON.stringify(g.dvd_map || {});
+      box.dataset.season = seasonRaw;
+      // Untouched rows are blanked first, so a season the guide doesn't list shows no
+      // names rather than the previous show's.
+      $$("#ep-rows .ep-title").forEach(t => {
+        if (t.value === t.dataset.orig) { t.value = ""; t.dataset.orig = ""; }
+      });
+      renumberRows();
+    };
+    const series = $("#ep-series");
+    if (series) {
+      let was = series.selectedOptions[0];
+      series.onchange = () => {
+        const opt = series.selectedOptions[0];
+        const name = $("#ep-name");
+        // The folder box follows the pick unless somebody typed their own name in it.
+        if (name && opt && opt.dataset.name
+            && (!was || name.value === (was.dataset.name || name.defaultValue))) {
+          name.value = opt.dataset.name;
+        }
+        was = opt;
+        refreshGuide();
+      };
+    }
+    ["ep-season", "ep-first"].forEach(id => {
+      const el = $("#" + id);
+      if (el) el.oninput = renumberRows;
+    });
+    // A plan made before the page was given the names: fetch them on the first change,
+    // or the numbers would move and the titles would not.
+    const firstBox = $("#ep-first");
+    if (firstBox) firstBox.addEventListener("input", () => {
+      const box = $("#ep-rows");
+      if (box && (box.dataset.names || "{}") === "{}") {
+        clearTimeout(guideTimer);
+        guideTimer = setTimeout(refreshGuide, 400);
+      }
+    });
+    const seasonBox = $("#ep-season");
+    if (seasonBox) seasonBox.addEventListener("input", () => {
+      clearTimeout(guideTimer);
+      guideTimer = setTimeout(refreshGuide, 400);
+    });
+
+    $$("[data-film]").forEach(b => b.onclick = async () => {
+      const name = (($("#film-name") || {}).value || "").trim();
+      if (!name) { toast("Give the film a name.", "bad"); return; }
+      if (!confirm(`File this disc as the film “${name}”?\n\nOnly the chosen title is kept.`)) return;
+      b.disabled = true;
+      try {
+        await api.post(`/api/queue/${b.dataset.film}/answer`, {
+          as_film: true, name, title_index: Number(($("#film-title") || {}).value) });
+      } catch (e) { toast(e.message, "bad"); b.disabled = false; return; }
+      route();
+    });
   });
 
   $$("[data-skip]").forEach(b => b.onclick = async () => {
@@ -4455,6 +4841,7 @@ function wireContent(section, sub) {
   // Fetching is a network round trip to somebody else's forum, so it happens after
   // the page is on screen rather than blocking it.
   if ($("#mk-key-offer")) offerBetaKey("#mk-key-offer", "#mk-key-input");
+  wireKeydb();
 
   /* The panel was drawn from whatever was already known, which on a first visit is
      nothing. Follow the probe that the page load kicked off. */
@@ -4764,6 +5151,13 @@ function wireContent(section, sub) {
     });
   }
 
+  const addFolder = $("#add-folder");
+  if (addFolder) addFolder.onclick = () => {
+    $("#share-add").innerHTML = `<div class="share-add"><h3>Add a folder</h3>
+      ${folderForm("a")}</div>`;
+    bindFolderForm("a", () => route());
+  };
+
   const addShare = $("#add-share");
   if (addShare) addShare.onclick = () => {
     $("#share-add").innerHTML = `<div class="share-add"><h3>Add a share</h3>
@@ -4899,6 +5293,10 @@ document.addEventListener("click", async (e) => {
     const r = await api.post("/api/shares/remount", {});
     say(r.message, r.ok ? "ok" : "warn");
     if (r.ok) { toast("Reconnected", "ok"); route(); return; }
+    if (r.diagnostics && out && !out.querySelector("a")) {
+      out.insertAdjacentHTML("beforeend", ` <a href="${r.diagnostics}" download>Download
+        diagnostics</a> to send if you need help.`);
+    }
   } catch (err) {
     // 503 means this box has no remount bridge yet -- offer the old lever rather than
     // leaving somebody with a button that only ever fails.
@@ -5028,6 +5426,8 @@ async function boot() {
     }
   }
   hideWaiting();
+  container = setup.container || null;
+  $("#power-menu").classList.toggle("hidden", !!container);
 
   state.gate = !!setup.gate;
   showTokenField(state.gate);

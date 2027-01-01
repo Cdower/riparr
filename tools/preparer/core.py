@@ -9,7 +9,9 @@ the two can never drift apart on the parts that are dangerous to get wrong.
 Stdlib only, except passlib. No AppKit here — this module must stay importable and
 testable without a window server.
 """
+import base64
 import hashlib
+import hmac
 import json
 import os
 import re
@@ -740,16 +742,22 @@ def image_for_board(assets, board_id):
 
     Matches on the board name embedded in Armbian/Raspberry Pi filenames (e.g.
     `..._Orangepizero2w_...`, `...-raspios-...`), so a folder holding several boards'
-    images hands back the right one.
+    images hands back the right one. An image one entry is tied to is that entry's alone:
+    the entry beside it is the same board, and its newest image is another file.
     """
     b = boards.get(board_id)
     if not b:
         return None
+    if b.image:
+        return next((i for i in find_images(assets) if i["name"] == b.image["name"]), None)
+    tied = {x.image["name"] for x in boards.BOARDS if x.image}
     if b.os == "raspios":
         needles = ["raspios"]
     else:
         needles = [b.armbian_slug.replace("-", ""), b.id.replace("-", "")]
     for img in find_images(assets):
+        if img["name"] in tied:
+            continue
         stem = img["name"].lower().replace("-", "").replace("_", "")
         if any(n in stem for n in needles):
             return img
@@ -800,9 +808,12 @@ def download_image(board_id, assets, progress=None, timeout=60):
     # 1. The expected checksum. No checksum, no download -- guessing is how a corrupt
     #    image becomes a card that fails later, mysteriously, on the board.
     try:
-        req = urllib.request.Request(src["sha_url"], headers={"User-Agent": "riparr-preparer"})
-        with urlopen(req, timeout=timeout) as r:
-            expected = _parse_sha_file(r.read().decode("utf-8", "ignore"))
+        expected = src.get("sha256")
+        if not expected:
+            req = urllib.request.Request(src["sha_url"],
+                                         headers={"User-Agent": "riparr-preparer"})
+            with urlopen(req, timeout=timeout) as r:
+                expected = _parse_sha_file(r.read().decode("utf-8", "ignore"))
     except Exception as e:
         return {"ok": False,
                 "error": "Couldn't fetch the image checksum for this board. %s"
@@ -819,7 +830,7 @@ def download_image(board_id, assets, progress=None, timeout=60):
     try:
         req = urllib.request.Request(src["url"], headers={"User-Agent": "riparr-preparer"})
         with urlopen(req, timeout=timeout) as r:
-            name = _filename_from_headers(r, "%s.img.xz" % board_id)
+            name = src.get("name") or _filename_from_headers(r, "%s.img.xz" % board_id)
             total = int(r.headers.get("Content-Length") or 0)
             done = 0
             with open(tmp, "wb") as f:
@@ -1235,10 +1246,14 @@ def ensure_key(assets):
     # A stale private key with no public half would make ssh-keygen refuse; clear it.
     if os.path.exists(priv):
         os.remove(priv)
-    r = subprocess.run(
-        [keygen, "-t", "ed25519", "-N", "", "-C", "riparr", "-f", priv],
-        capture_output=True, text=True,
-        **({"creationflags": 0x08000000} if sys.platform == "win32" else {}))
+    try:
+        r = subprocess.run(
+            [keygen, "-t", "ed25519", "-N", "", "-C", "riparr", "-f", priv],
+            stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL, timeout=30,
+            **({"creationflags": 0x08000000} if sys.platform == "win32" else {}))
+    except (OSError, subprocess.TimeoutExpired):
+        return None
     if r.returncode != 0 or not os.path.exists(pub):
         return None
     try:
@@ -1263,23 +1278,59 @@ def forget_host_keys(known_hosts, names):
     thing SSH can say, about the one change the user just made on purpose. Found on
     2026-10-12 by re-flashing the reference box and pasting the done screen's ssh line.
 
-    Only the named entries go; everything else in the file is someone else's. A copy is
-    kept as `<file>.old` by ssh-keygen itself. Returns how many names had an entry.
+    Only the named entries go; everything else in the file is someone else's, and stays
+    as it is to the byte. A copy is kept as `<file>.old`. Returns how many names had an
+    entry.
+
+    Done here rather than with `ssh-keygen -R`. On Windows 11 that never returns when the
+    name is not in the file and its output is a pipe, so once a box had been set up, the
+    next card hung before its write began.
     """
-    if not os.path.exists(known_hosts):
+    path = os.path.realpath(known_hosts)
+    try:
+        with open(path, "rb") as f:
+            lines = f.read().splitlines(keepends=True)
+    except OSError:
         return 0
-    keygen = shutil.which("ssh-keygen")
-    if not keygen:
+    wanted = {n.strip().lower() for n in names if n and n.strip()}
+    kept, found = [], set()
+    for line in lines:
+        hit = _hosts_named(line, wanted)
+        found |= hit
+        if not hit:
+            kept.append(line)
+    if not found:
         return 0
-    forgot = 0
-    for n in names:
-        r = subprocess.run(
-            [keygen, "-R", n, "-f", known_hosts], capture_output=True, text=True,
-            **({"creationflags": 0x08000000} if sys.platform == "win32" else {}))
-        # ssh-keygen says "# Host <n> found" for each entry it removed.
-        if r.returncode == 0 and "found" in (r.stdout or ""):
-            forgot += 1
-    return forgot
+    tmp = None
+    try:
+        fd, tmp = tempfile.mkstemp(prefix=".known_hosts-", dir=os.path.dirname(path))
+        with os.fdopen(fd, "wb") as f:
+            f.write(b"".join(kept))
+        shutil.copymode(path, tmp)
+        shutil.copy2(path, path + ".old")
+        os.replace(tmp, path)
+    except OSError:
+        if tmp and os.path.exists(tmp):
+            os.remove(tmp)
+        return 0
+    return len(found)
+
+
+def _hosts_named(line, wanted):
+    """Which of `wanted` this known_hosts line is for. Comments and @-lines: none."""
+    fields = line.split()
+    if len(fields) < 3 or fields[0][:1] in (b"#", b"@"):
+        return set()
+    hosts = fields[0].decode("utf-8", "replace")
+    if not hosts.startswith("|1|"):
+        return wanted & set(hosts.lower().split(","))
+    # Hashed, as Debian and Ubuntu write them: HMAC-SHA1 of the name, keyed by the salt.
+    try:
+        salt, digest = (base64.b64decode(x) for x in hosts.split("|")[2:4])
+    except ValueError:
+        return set()
+    return {n for n in wanted
+            if hmac.compare_digest(hmac.new(salt, n.encode(), hashlib.sha1).digest(), digest)}
 
 
 # ────────────────────────────── Updates ──────────────────────────────

@@ -145,6 +145,27 @@ unset_default_kv() {   # key
   changed "$f: ${key} removed (back to the unit's default)"
 }
 
+# The port riparr.conf names, or 9797.
+#
+# Parsed, never sourced: `RIPARR_WIFI_SSID=Toucan Sandwich` run as shell executes
+# `Sandwich`, and set -e then ends the install before it starts (#13). It also runs as
+# root, from a partition anybody holding the card can edit. Same rule as conf_get in
+# packaging/riparr-firstboot.sh: the value is everything after the first `=`. The port
+# is the only line wanted here.
+conf_port() {   # riparr.conf (may be missing)
+  local p=""
+  if [ -f "$1" ]; then
+    p=$(sed -n 's/^[[:space:]]*RIPARR_PORT=//p' "$1" 2>/dev/null \
+        | tail -n 1 | tr -d '\r' | sed -e 's/[[:space:]]*$//' -e 's/^"\(.*\)"$/\1/') || p=""
+  fi
+  # 10#: a leading zero would otherwise be read as octal, and 08 as an error.
+  if [[ "$p" =~ ^[0-9]{1,5}$ ]] && (( 10#$p >= 1 && 10#$p <= 65535 )); then
+    echo "$((10#$p))"
+  else
+    echo 9797
+  fi
+}
+
 main() {
   parse_args "$@"
   [ "$(id -u)" = 0 ] || die "Run this with sudo:  sudo bash tools/install.sh"
@@ -165,12 +186,8 @@ main() {
     fi
   done
 
-  local PORT=9797
-  if [ -n "$BOOT" ] && [ -f "$BOOT/riparr.conf" ]; then
-    # shellcheck disable=SC1090
-    . "$BOOT/riparr.conf"
-    PORT="${RIPARR_PORT:-9797}"
-  fi
+  local PORT
+  PORT=$(conf_port "$BOOT/riparr.conf")
 
   [ -n "$MODE" ] || MODE=$(decide_mode "$BOOT" /proc/device-tree/model)
   settle_switches

@@ -228,10 +228,10 @@ def clear_events():
 def log_files():
     """Every rotated file, newest write first, as the Log Files page lists them."""
     where = log_dir()
-    if where is None:
-        return []
+    # mount.txt is written by root whatever this setting says; see platform.MOUNT_LOG.
+    paths = [P.MOUNT_LOG] + (glob.glob(os.path.join(where, "*.txt*")) if where else [])
     out = []
-    for path in glob.glob(os.path.join(where, "*.txt*")):
+    for path in paths:
         try:
             st = os.stat(path)
         except OSError:
@@ -245,6 +245,8 @@ def log_files():
 
 def log_path(name):
     """Resolve a log filename, refusing anything that escapes the log directory."""
+    if name == os.path.basename(P.MOUNT_LOG):
+        return P.MOUNT_LOG if os.path.isfile(P.MOUNT_LOG) else None
     where = log_dir()
     if where is None or "/" in name or "\\" in name or name.startswith("."):
         return None
@@ -260,7 +262,8 @@ def delete_log_files():
     Deleting the live files out from under an open RotatingFileHandler leaves it writing
     to an unlinked inode, and the log silently stops appearing on disk.
     """
-    live = {"riparr.txt", "riparr.debug.txt"}
+    # mount.txt is root's, in a directory this account cannot delete from.
+    live = {"riparr.txt", "riparr.debug.txt", os.path.basename(P.MOUNT_LOG)}
     where = log_dir()
     n = 0
     for f in log_files():
@@ -325,6 +328,8 @@ def create_backup(kind="manual"):
     # to themselves, so the password never goes in it -- the restore re-prompts.
     for s in payload["shares"]:
         s.pop("password", None)
+    for k in db.NOT_BACKED_UP:
+        payload["settings"].pop(k, None)
 
     with zipfile.ZipFile(path, "w", zipfile.ZIP_DEFLATED) as z:
         z.writestr("riparr.json", json.dumps(payload, indent=2))
@@ -409,14 +414,19 @@ def _apply(payload, name):
 def restore_settings(settings):
     """Store every setting that is a setting. Returns (stored, {key: why rejected}).
 
-    The cookie key is never restored -- a backup is a file that gets mailed about.
+    State that belongs to this box alone is never restored (db.NOT_RESTORED): the
+    cookie key, and what Home Assistant has been told.
     Anything that fails db.check_setting is skipped rather than stored, because a
     hand-edited file is exactly the input this door sees, and one bad value used to
     take the dashboard down on its next poll.
     """
     n, rejected = 0, {}
     for k, v in settings.items():
-        if k == "session_secret":
+        if k in db.NOT_RESTORED or k == "tracks_live":
+            continue
+        # A backup from before the track settings did anything carries the defaults
+        # nobody chose. See db.migrate_settings, which drops them from the box itself.
+        if "tracks_live" not in settings and v == db.OLD_TRACK_DEFAULTS.get(k, db):
             continue
         why = db.check_setting(k, v)
         if why:
@@ -440,6 +450,9 @@ def restore_settings(settings):
     if any(k.startswith("profiling_") and k not in rejected for k in settings):
         from . import profiling as PROF  # imports system; so not at module level
         PROF.apply()
+    if any(k.startswith("mqtt_") and k not in rejected for k in settings):
+        from . import mqtt as MQ         # imports system too
+        MQ.poke()
     return n, rejected
 
 
@@ -483,6 +496,84 @@ def restore_discs(discs):
         db.record_disc(fp, **fields)
         n += 1
     return n
+
+
+# ─────────────────────────────── health ───────────────────────────────
+
+def health(clock, mk, drives, share, wifi, storage, mode, optical=None):
+    """What is wrong with the box, as the Health table on System → Status lists it.
+
+    Derived here, once. It used to be derived in the browser, and then a second time in
+    mqtt.py for a broker that cannot run the browser's JavaScript -- two copies in two
+    languages, held together by a comment asking whoever changed one to change the
+    other. The page and `system/health` now read the same list.
+
+    Each entry is a level (`bad` or `warn`), a message in plain text, and the route of
+    the screen that fixes it with a name for the link. Everything is passed in: the
+    callers have these to hand already, and looking them up again is not free here.
+    """
+    out = []
+
+    def say(level, message, href, action):
+        out.append({"level": level, "message": message, "href": href, "action": action})
+
+    # The clock goes first, because it invalidates several of the messages below it.
+    # This board has no RTC and the power gets pulled, so an unsynchronised boot is
+    # routine rather than exotic -- and every "N days left" is a subtraction against it.
+    plausible = bool(clock.get("plausible"))
+    if not plausible:
+        say("bad", "The system clock reads %s, which can't be right. Dates and key "
+            "expiry are meaningless until it syncs — check this box can reach the "
+            "internet." % time.strftime("%d %b %Y %H:%M",
+                                        time.localtime(clock.get("now") or 0)),
+            "#/settings/network", "Network settings")
+    elif clock.get("synced") is False:
+        say("warn", "The clock hasn't synchronised with a time server yet, so dates "
+            "may be slightly out.", "#/system/status", "Details")
+
+    days = mk.get("days_left")
+    if not mk.get("installed"):
+        say("bad", "MakeMKV is not installed, so no disc can be read.",
+            "#/settings/general", "Install MakeMKV")
+    elif days is not None and not plausible:
+        say("warn", "Riparr can't tell whether the MakeMKV key is still valid, because "
+            "the clock is wrong.", "#/settings/general", "Update the key")
+    elif days is not None and days <= 0:
+        say("bad", "The MakeMKV key has expired. Rips will fail until it is replaced.",
+            "#/settings/general", "Update the key")
+    elif mk.get("key_stale"):
+        say("warn", "A newer MakeMKV key has been published — the one on this box is "
+            "older and may already have lapsed.", "#/settings/general", "Update the key")
+    elif days is not None and days <= int(db.get("warn_key_days") or 7):
+        say("warn", "The MakeMKV key expires in %d day(s)." % days,
+            "#/settings/general", "Update the key")
+
+    if not drives:
+        if optical is None:
+            optical = P.optical_diagnosis()
+        say("bad", "No optical drive detected — %s."
+            % ((optical or {}).get("summary") or "nothing is on the USB bus"),
+            "#/system/status", "Details")
+    elif P.IS_CONTAINER:
+        # A drive can be half here: its tray works through sr and MakeMKV needs sg.
+        problem = (optical if optical is not None else P.optical_diagnosis()).get("summary")
+        if problem:
+            say("bad", "No disc can be read — %s." % problem, "#/system/status", "Details")
+    if P.local_share(share):
+        library = P.library_status(share)
+        if not library["mounted"]:
+            say("bad", library["reason"], "#/settings/library", "Library settings")
+    if not share:
+        say("warn", "No network share configured, so finished rips have nowhere to go.",
+            "#/settings/library", "Add a share")
+    if not wifi.get("connected"):
+        say("bad", "Wi-Fi is not connected.", "#/settings/network", "Network settings")
+    if storage.get("dedicated") is False:
+        say("warn", "Rips are staged on the system filesystem, not a dedicated partition.",
+            "#/system/status", "Details")
+    if mode == "degraded":
+        say("warn", "Not enough free space to rip safely.", "#/system/status", "Details")
+    return out
 
 
 # ─────────────────────────────── scheduled tasks ───────────────────────────────
@@ -538,8 +629,11 @@ def _task_update_check():
         notify.send(
             "update_available",
             title="Riparr %s is available" % latest,
-            body=("You're on %s. System → Updates installs it and restarts, and "
-                  "nothing is changed until you say so." % r.get("current", "?")))
+            body=("You're on %s. %s" % (
+                r.get("current", "?"),
+                "Update the container image to get it." if P.IS_CONTAINER else
+                "System → Updates installs it and restarts, and nothing is changed "
+                "until you say so.")))
         db.set("last_update_announced", latest)
     return "Update check: %s available" % latest
 

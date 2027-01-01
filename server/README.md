@@ -22,6 +22,7 @@ is exercisable on a laptop. `IS_APPLIANCE` is the only switch.
 | `riparr/metrics.py` | `/metrics` for Prometheus; off unless `RIPARR_METRICS_TOKEN` is set |
 | `riparr/profiling.py` | The sampling profiler and its Pyroscope uploader |
 | `riparr/shares.py` | SMB discovery, and the write test that proves a share works |
+| `riparr/mqtt.py` | State on an MQTT broker, two commands back, Home Assistant discovery |
 | `riparr/updater.py` | Update check and install against the official repository |
 | `static/` | The web UI |
 | `static/themes/` | theme.park palettes (MIT), plus `servarr.css` |

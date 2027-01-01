@@ -29,7 +29,42 @@ DB="${RIPARR_DB:-/var/lib/riparr/riparr.db}"
 MOUNT="${RIPARR_LIBRARY_MOUNT:-/srv/library}"
 PY="${RIPARR_PYTHON:-python3}"
 
-log() { echo "riparr-mount: $*"; }
+# Everything this script says also goes to a file the web service can read. journald
+# alone was not enough: Armbian keeps it in RAM, the service account cannot read it, and
+# so the one line that said *why* a share would not mount -- the mount error -- was the
+# one line nobody could get to. A customer's LinkStation spent a week reported as
+# "probably asleep" while that line sat in a journal no-one could open.
+#
+# Both files go in root's own status directory (packaging/status-lib.sh says why), never
+# beside the database: that directory is the service's, this runs as root, and a log file
+# replaced by a link there would have root writing wherever the link points. It is in
+# memory, so what a mount said is kept until the next restart and never wears the card.
+STATUS_DIR="${RIPARR_STATUS_DIR:-/run/riparr-status}"
+[ -d "$STATUS_DIR" ] || install -d -m 0755 "$STATUS_DIR" 2>/dev/null
+MLOG="$STATUS_DIR/mount.txt"
+# One line per share this run looked at: id, ok, epoch, SMB version, address, error.
+# platform.mount_status() reads it, so the page can say the reason instead of guessing.
+STATUS="$STATUS_DIR/mount-status.tsv"
+STATUS_NEW=""
+
+log() {
+  echo "riparr-mount: $*"
+  [ -d "$STATUS_DIR" ] && echo "$(date '+%Y-%m-%d %H:%M:%S') $*" >> "$MLOG" 2>/dev/null
+  return 0
+}
+status() { STATUS_NEW+="$1"$'\t'"$2"$'\t'"$(date +%s)"$'\t'"$3"$'\t'"$4"$'\t'"${5//[$'\t\n']/ }"$'\n'; }
+finish() {
+  # Capped: the last 400 lines is far more boots and reconnects than anyone reads, and
+  # this is memory the box has little of.
+  if [ -f "$MLOG" ]; then
+    tail -n 400 "$MLOG" > "$MLOG.tmp" 2>/dev/null && mv -f "$MLOG.tmp" "$MLOG"
+    chmod 0644 "$MLOG" 2>/dev/null
+  fi
+  if [ -n "$STATUS_NEW" ] && [ -d "$STATUS_DIR" ]; then
+    printf '%s' "$STATUS_NEW" > "$STATUS.tmp" && chmod 0644 "$STATUS.tmp" && mv -f "$STATUS.tmp" "$STATUS"
+  fi
+}
+trap finish EXIT
 
 [ -x "$PY" ] || PY=python3
 command -v mount.cifs >/dev/null || { log "cifs-utils is not installed; skipping"; exit 0; }
@@ -85,8 +120,18 @@ def refuse(sid, why):
 
 wanted = []
 # Every destination kind in db.KINDS. Music was added after films and television, and a
-# list that names them by hand is a list that silently stops mounting the next one.
-for key in ("movie_share_id", "tv_share_id", "music_share_id"):
+# list that names them by hand is a list that silently stops mounting the next one --
+# which is exactly what happened to data discs: added to db.KINDS, never added here, so
+# a data destination on its own share was never mounted at all. So ask the settings for
+# every *_share_id rather than naming them; one that was never set uses the default,
+# which is added below anyway.
+try:
+    keys = [r[0] for r in c.execute(
+        "SELECT key FROM settings WHERE key LIKE '%\\_share\\_id' ESCAPE '\\'")]
+except Exception:
+    keys = []
+for key in sorted(set(keys) | {"movie_share_id", "tv_share_id", "music_share_id",
+                               "data_share_id"}):
     sid = setting(c, key)
     sid = sid if sid in shares else default_id
     if sid not in wanted:
@@ -204,10 +249,13 @@ while IFS=$'\t' read -r SID ISDEF HOST SHARE USER DOMAIN; do
   if mountpoint -q "$TARGET"; then
     HAVE=$(source_at "$TARGET")
     if [ "$HAVE" = "$(lower "$WANT")" ]; then
-      log "already mounted at $TARGET"; continue
+      log "already mounted at $TARGET"; status "$SID" 1 "" "" ""; continue
     fi
     log "$TARGET holds ${HAVE:-another share}; replacing it with $WANT"
-    umount -l "$TARGET" 2>/dev/null || { log "could not unmount $TARGET"; continue; }
+    umount -l "$TARGET" 2>/dev/null || {
+      log "could not unmount $TARGET"
+      status "$SID" 0 "" "" "another share is still mounted there and would not unmount"
+      continue; }
   fi
 
   # The share row holds the password, so it is read here and written only to a 0600
@@ -249,10 +297,21 @@ PYEOF
   # `soft` so a NAS that goes away returns an error instead of wedging the rip in
   # uninterruptible sleep -- D4 says the cable gets pulled, and a hung mount is the one
   # state this appliance cannot recover from on its own.
+  #
+  # `iocharset=utf8` because the kernel's default is not: Armbian builds cifs with
+  # CONFIG_NLS_DEFAULT=iso8859-1, so every UTF-8 filename was read as Latin-1, one
+  # character per byte. "Ein Münchner im Himmel" reached the NAS as "Ein MÃ¼nchner im
+  # Himmel", and verification -- which goes through smbclient, in UTF-8 -- then could
+  # not find the file it had just written and failed the rip.
   BASE="credentials=$CRED,uid=$UID_R,gid=$GID_R,file_mode=0664,dir_mode=0775,soft,noatime"
+  # With a way back: a kernel that has neither utf8 built in nor nls_utf8 to load refuses
+  # the whole mount over this one option, and a share that worked yesterday must not stop
+  # working over a name nobody on that box has typed.
+  CS=",iocharset=utf8"
   ADDR=$(resolve "$HOST")
   if [ -z "$ADDR" ]; then
     log "could not find $HOST by DNS or by network name — rips bound for it will stage on the card instead"
+    status "$SID" 0 "" "" "could not find $HOST by DNS or by network name"
     rm -f "$CRED"; continue
   fi
   # The address came from getent or a NetBIOS answer, not from the database -- but it
@@ -262,14 +321,70 @@ PYEOF
   esac
   [ "$ADDR" != "$HOST" ] && BASE="$BASE,ip=$ADDR"
 
-  DONE=0; ERR=""
-  for VERS in 3.1.1 3.0 2.1; do
+  # Newest first, down to SMB 1. 2.1 used to be the floor, and that left out every NAS
+  # whose Samba predates 4.0 -- Buffalo LinkStations, older WD and Zyxel boxes -- which
+  # speak 2.0 at best. smbclient negotiates 2.0 happily, so the share's Test passed and
+  # the page said "verified just now" beside "Not connected", for ever. SMB 1 is last and
+  # only reached when nothing newer answers; it is logged as such so it can be fixed on
+  # the NAS rather than lived with.
+  DONE=0; ERR=""; ERRS=""; USED=""; FIRST=""
+  for VERS in 3.1.1 3.0 2.1 2.0 1.0; do
     # Keep the error: thrown away, every failure here looked like a NAS that was off.
-    if ERR=$(mount -t cifs "//$HOST/$SHARE" "$TARGET" -o "$BASE,vers=$VERS" 2>&1); then
-      log "mounted //$HOST/$SHARE at $TARGET (SMB $VERS, $ADDR)"; DONE=1; break
+    if ERR=$(mount -t cifs "//$HOST/$SHARE" "$TARGET" -o "$BASE$CS,vers=$VERS" 2>&1); then
+      DONE=1; USED=$VERS; break
     fi
+    # error(79) is ELIBACC, which is how cifs says it could not load the character set.
+    case "$ERR" in
+      *"error(79)"*)
+        log "this kernel has no utf8 character set; mounting //$HOST/$SHARE without it, so accented names may come out wrong"
+        CS=""
+        if ERR=$(mount -t cifs "//$HOST/$SHARE" "$TARGET" -o "$BASE$CS,vers=$VERS" 2>&1); then
+          DONE=1; USED=$VERS; break
+        fi ;;
+    esac
+    ERR=${ERR:-no error given}
+    ERRS+="SMB $VERS: ${ERR//$'\n'/ }; "
+    # The newest version's answer is the one to report: what SMB 1 says on a kernel
+    # built without it ("Invalid argument") explains nothing about this NAS.
+    [ -n "$FIRST" ] || FIRST=$ERR
+    case "$ERR" in
+      # Wrong password or no such share: the server understood this version well
+      # enough to answer. Older versions will only say the same thing, and each try is
+      # another failed login in the NAS's log -- some lock the account after a few.
+      *"error(13)"*|*"error(2)"*) FIRST=$ERR; break ;;
+      # Nothing answered at all. No version will do better, and five timeouts in a row
+      # is a Reconnect button that spins for a minute.
+      *"error(110)"*|*"error(113)"*|*"error(115)"*|*"error(111)"*) break ;;
+    esac
   done
-  [ "$DONE" = "1" ] || log "could not mount //$HOST/$SHARE at $ADDR: ${ERR:-no error given} — rips bound for it will stage on the card instead"
+
+  # "Invalid argument" is about the options, not the NAS: some kernel and NAS pairs refuse
+  # noatime, or want the owner forced and byte-range locks left alone, and every version
+  # above then fails the same way. Found on a Buffalo LinkStation (#16), where mounting
+  # by hand with these worked. So once more, plainly: first letting the two ends agree a
+  # version between themselves, then the oldest ones by name.
+  if [ "$DONE" = 0 ] && [[ "$ERRS" == *"error(22)"* ]]; then
+    PLAIN="${BASE/,noatime/},forceuid,forcegid,nobrl"
+    for TRY in "" ",vers=2.0" ",vers=1.0"; do
+      if ERR=$(mount -t cifs "//$HOST/$SHARE" "$TARGET" -o "$PLAIN$CS$TRY" 2>&1); then
+        DONE=1; USED=${TRY#,vers=}; USED=${USED:-negotiated}
+        log "//$HOST/$SHARE refused the usual options; mounted without noatime, with forceuid,forcegid,nobrl"
+        break
+      fi
+      ERRS+="plain${TRY}: ${ERR//$'\n'/ }; "
+    done
+  fi
+  if [ "$DONE" = "1" ]; then
+    log "mounted //$HOST/$SHARE at $TARGET (SMB $USED, $ADDR)"
+    [ "$USED" = "1.0" ] && log "//$HOST only speaks SMB 1. It works, but SMB 1 is old and insecure; turning on SMB 2 or 3 on the NAS is worth doing"
+    status "$SID" 1 "$USED" "$ADDR" ""
+  else
+    log "could not mount //$HOST/$SHARE at $ADDR — ${ERRS%; } — rips bound for it will stage on the card instead"
+    # The kernel usually says more than mount.cifs does ("Dialect not supported", "bad
+    # network name"), and only root can read it.
+    dmesg 2>/dev/null | grep -iE "cifs|smb" | tail -n 6 | while IFS= read -r k; do log "  kernel: $k"; done
+    status "$SID" 0 "" "$ADDR" "$FIRST"
+  fi
   rm -f "$CRED"
 done <<< "$ROWS"
 

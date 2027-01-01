@@ -286,6 +286,7 @@ fi
 # service asks for itself once it is running (backup.start).
 if [ -f "$UNITS/riparr-dvdtools.path" ] && [ -d "$RUN" ]; then
     if ! command -v dvdbackup >/dev/null 2>&1 \
+       || ! command -v genisoimage >/dev/null 2>&1 \
        || ! ldconfig -p 2>/dev/null | grep -q 'libdvdcss\.so\.2'; then
         touch "$RUN/dvdtools.request"
         say "DVD backup tools requested (they install in the background)"
