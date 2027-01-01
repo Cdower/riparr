@@ -8,6 +8,7 @@ import copy
 import functools
 import json
 import os
+import re
 import sqlite3
 import threading
 import time
@@ -113,6 +114,9 @@ ADDED_COLUMNS = {
         # as its own folder (rip.BACKUP). NULL on every job from before backups existed,
         # which all made an MKV, so readers treat NULL as mkv.
         ("output", "TEXT"),
+        # On a backup made alongside an MKV of the same disc, that MKV's job. Set, it
+        # files under `backup_folder` and leaves the disc's own record alone.
+        ("beside", "INTEGER"),
         # The year, kept apart from `title` because identify strips it out of the title.
         # A staged rip is filed by the sender, later, from the database -- and the year
         # used to live only in memory on the worker's copy of the job, so every staged
@@ -259,16 +263,30 @@ DEFAULTS = {
     # Plex and Jellyfin still match perfectly -- the names are for humans reading a
     # folder. See tv.py for why this is TVmaze and not TMDB.
     "tv_metadata": True,
+    # Optional. With a key, episode numbers and names come from TMDB, which is what Plex's
+    # and Jellyfin's default agents read, instead of TVmaze. See tv.tmdb_episodes.
+    "tmdb_api_key": "",
     # Where a special goes. Plex accepts either; Jellyfin documents "Season 00" and
     # prefers a descriptive name over S00E01 when the metadata does not know the
     # special. Both read this folder as season zero.
     "tv_specials_folder": "Season 00",
-    "audio_languages": ["eng"],
-    "subtitle_languages": ["eng"],
+    # Which tracks go in the MKV (tracks.py). Empty is every language, and these four
+    # together are "keep everything", which is what every rip did while they were only
+    # saved. Dropping tracks is something a person asks for.
+    "audio_languages": [],
+    "subtitle_languages": [],
     "keep_forced_subtitles": True,
-    "keep_commentary": False,
+    "keep_commentary": True,
     "min_title_seconds": 120,
+    # main | all | backup | both. Both is the MKV and then the whole disc, from one
+    # insert: rip._chain_backup queues the second while the disc is still in.
     "rip_mode": "main",
+    # A full disc backup as the disc's own folder, or packed into one .iso.
+    "backup_format": "folder",
+    # Where the backup goes when there is an MKV of the same disc as well. Not the film's
+    # own folder: a media server that finds BDMV in a folder reads the whole folder as
+    # that disc, and hides the MKV beside it.
+    "backup_folder": "Disc Backups",
     # "auto" | "burst" | "stream" | "direct". Direct points MakeMKV at the library
     # share itself, so nothing is staged on the card. On the reference board that is
     # ~18 MB/s against the card's ~9.4, it removes the card as a size limit (a 22 GiB
@@ -328,7 +346,6 @@ DEFAULTS = {
     # which is the right answer if losing the network matters less than staying up.
     "netwatch_reboot": True,
     "webhook_url": "",
-    "watch_folder": "",
     # Every Wi-Fi network this box will join, best first. A list rather than one entry
     # because the box is meant to be carried: taking it to somebody else's house means
     # their network has to be in it before it gets there, since there is no screen to
@@ -368,6 +385,25 @@ DEFAULTS = {
     "profiling_url": "",
     "profiling_user": "",
     "profiling_token": "",
+    # MQTT: the box's state on a broker, continuously, for Home Assistant and friends.
+    # Off until a broker is named; see mqtt.py for the topics.
+    "mqtt_enabled": False,
+    "mqtt_host": "",
+    "mqtt_port": 1883,
+    "mqtt_tls": False,
+    "mqtt_tls_insecure": False,
+    "mqtt_username": "",
+    "mqtt_password": "",
+    # Empty means riparr/<hostname>, so two boxes on one broker do not collide.
+    "mqtt_base_topic": "",
+    "mqtt_discovery": True,
+    "mqtt_discovery_prefix": "homeassistant",
+    # How long job/state says "done" after a rip finishes, before it goes back to
+    # "idle". A new disc ends it sooner. 0 skips "done" altogether.
+    "mqtt_done_seconds": 600,
+    # The prefix Home Assistant discovery was last announced under, so it can be
+    # taken back. Written by mqtt.py, not by a person.
+    "mqtt_discovery_published": "",
     "makemkv_key": "",
     # Resolved from whichever source answered, and only ever the expiry of the key this
     # box actually holds -- see makemkv._record_expiry. Durable, so the countdown keeps
@@ -417,6 +453,10 @@ CHOICES = {
 }
 
 
+_NOT_IN_PATHS = re.compile(r'[;"*?<>|\x00-\x1f\x7f]')
+_CONTROL = re.compile(r"[\x00-\x1f\x7f]")
+
+
 def check_setting(key, value):
     """Why `value` cannot be stored under `key`, or None if it can.
 
@@ -449,6 +489,16 @@ def check_setting(key, value):
         want, ok = "a number", _is_int(value)
     elif isinstance(default, str):
         want, ok = "text", isinstance(value, str)
+        if ok and key.endswith(("_folder", "_template")):
+            # One rule for every door. `..` climbs out of the library, and the rest are
+            # characters a share refuses or smbclient reads as commands (shares._q).
+            if ".." in (p.strip() for p in value.replace("\\", "/").split("/")):
+                return "%s can't contain '..'." % key
+            if _NOT_IN_PATHS.search(value):
+                return ('%s can\'t contain any of ; " * ? < > | or a line break.' % key)
+        # The key is written into MakeMKV's settings.conf, one setting to a line.
+        if ok and key == "makemkv_key" and _CONTROL.search(value.strip()):
+            return "The MakeMKV key can't contain a line break."
     elif isinstance(default, list):
         want, ok = "a list", isinstance(value, list)
     else:
@@ -553,6 +603,7 @@ def migrate_settings(c=None):
     """
     commit = c is None
     c = c or conn()
+    changed = False
     stored = {r["key"]: json.loads(r["value"]) for r in c.execute(
         "SELECT key, value FROM settings WHERE key IN ('on_season_disc','auto_tv')")}
     if stored.get("on_season_disc") == "ask" and "auto_tv" not in stored:
@@ -560,9 +611,29 @@ def migrate_settings(c=None):
                   ("auto_tv", json.dumps("show")))
         c.execute("INSERT OR REPLACE INTO settings(key, value) VALUES (?, ?)",
                   ("on_season_disc", json.dumps("unsure")))
+        changed = True
+    # The track settings did nothing until 0.8.0, and the page saves every box on it, so
+    # the old defaults -- English only, no commentary -- are stored on boxes where nobody
+    # chose them. Left alone, updating would have started dropping the German from German
+    # films. Once, and only a value equal to the old default: a list somebody typed is
+    # kept, and starts working. system.restore_settings applies the same rule to a backup
+    # from before the change, which would otherwise bring the old defaults back.
+    if not c.execute("SELECT 1 FROM settings WHERE key='tracks_live'").fetchone():
+        for key, old in OLD_TRACK_DEFAULTS.items():
+            row = c.execute("SELECT value FROM settings WHERE key=?", (key,)).fetchone()
+            if row and json.loads(row["value"]) == old:
+                c.execute("DELETE FROM settings WHERE key=?", (key,))
+        c.execute("INSERT INTO settings(key, value) VALUES ('tracks_live', 'true')")
+        changed = True
+    if changed:
         if commit:
             c.commit()
         settings_changed()
+
+
+# What the track settings were stored as before they did anything.
+OLD_TRACK_DEFAULTS = {"audio_languages": ["eng"], "subtitle_languages": ["eng"],
+                      "keep_commentary": False}
 
 
 # Settings, as their stored JSON text, keyed by name; None means "no row". `get` used to
@@ -587,6 +658,45 @@ def settings_changed():
     with _settings_lock:
         _settings.clear()
         _settings_gen += 1
+
+
+# What is masked on the page, removed from the diagnostics and left out of a backup. One
+# list, because each of those once had its own and each was missing something.
+SECRET_SETTINGS = ("smtp_password", "ntfy_token", "tmdb_api_key", "mqtt_password",
+                   "profiling_token")
+# Secrets no page ever shows, masked or not: the cookie key and the Wi-Fi keys.
+HIDDEN_SETTINGS = ("session_secret", "wifi_networks")
+
+# State about *this* box that a backup or an export from another moment must not
+# overwrite. The cookie key is one. What is retained on the MQTT broker is another: put
+# back an older value and the box forgets entities it announced, and can never delete them.
+NOT_RESTORED = ("session_secret", "mqtt_discovery_published")
+
+# Left out of a backup and of an export, like the share passwords are: both are files
+# that get downloaded and mailed around. The cookie key in one of them signs anybody in;
+# a webhook's address is its password. Each is typed in again after a restore onto a new
+# card, and the restore names the ones that were set (see omitted_secrets). Restoring
+# onto the same box loses nothing: what is there already is left alone.
+NOT_BACKED_UP = HIDDEN_SETTINGS + SECRET_SETTINGS + ("discord_webhook", "webhook_url")
+
+_SECRET_NAMES = {
+    "wifi_networks": "Wi-Fi networks", "smtp_password": "the email password",
+    "ntfy_token": "the ntfy token", "tmdb_api_key": "the TMDB key",
+    "mqtt_password": "the MQTT password", "profiling_token": "the profiling token",
+    "discord_webhook": "the Discord webhook", "webhook_url": "the webhook address"}
+
+
+def without_secrets(settings):
+    """(settings fit for a file that leaves the box, the keys left out that were set)."""
+    kept = {k: v for k, v in settings.items() if k not in NOT_BACKED_UP}
+    return kept, sorted(k for k in NOT_BACKED_UP if k in _SECRET_NAMES and settings.get(k))
+
+
+def still_needed(omitted):
+    """In words, which of a backup's left-out secrets this box does not have either."""
+    have = all_settings()
+    return [_SECRET_NAMES[k] for k in _SECRET_NAMES
+            if isinstance(omitted, list) and k in omitted and not have.get(k)]
 
 
 def get(key, default=None):
@@ -787,12 +897,24 @@ KINDS = {
 }
 
 
+def clean_folder(v):
+    """A typed folder as forward-slash segments: `Riparr\\Riparr Dumps\\Movies` from a
+    Windows user is three folders, not one name with backslashes in it. Through the
+    mount that name is an invalid one -- [Errno 22] at the very end of a rip (#31).
+    Share paths were always cleaned (shares.normalise); these never were.
+
+    Applied on read as well as on save, so a box that already stored one is fixed by
+    updating rather than by retyping.
+    """
+    parts = [p.strip() for p in str(v or "").replace("\\", "/").split("/")]
+    return "/".join(p for p in parts if p and p != ".")
+
+
 def destination(kind="movie"):
     """(share, folder) for this kind of disc. Folder may be empty; share may be None."""
     share_key, folder_key, _ = KINDS.get(kind) or KINDS["movie"]
     share = share_by_id(get(share_key)) or default_share()
-    folder = (get(folder_key) or "").strip("/")
-    return share, folder
+    return share, clean_folder(get(folder_key))
 
 
 def destinations():
@@ -874,14 +996,19 @@ def _ensure_default_share():
 # ── jobs / discs (queue + history) ──
 
 def list_jobs(states=None, limit=50):
-    q = "SELECT * FROM jobs"
+    # Ids first, rows second. A season's row carries its whole plan, and sorting full rows
+    # read every one in the history off the card to keep a handful.
+    q = "SELECT id FROM jobs"
     args = []
     if states:
         q += " WHERE state IN (%s)" % ",".join("?" * len(states))
         args += list(states)
     q += " ORDER BY COALESCE(started_at,0) DESC LIMIT ?"
     args.append(limit)
-    return [dict(r) for r in conn().execute(q, args)]
+    c = conn()
+    rows = (c.execute("SELECT * FROM jobs WHERE id=?", (r["id"],)).fetchone()
+            for r in c.execute(q, args).fetchall())
+    return [dict(r) for r in rows if r]
 
 
 def job_counts():
@@ -934,6 +1061,21 @@ def job_for_remote_name(name):
         "SELECT * FROM jobs WHERE remote_name=? AND state='done' "
         "ORDER BY id DESC LIMIT 1", (name,)).fetchone()
     return dict(row) if row else None
+
+
+def filed_since(name, since, job_id):
+    """Has any other job put something at this path since then? Looks inside season plans,
+    because a season's own `remote_name` is only the last file it sent."""
+    for r in conn().execute("SELECT * FROM jobs WHERE id!=? AND updated_at>=?",
+                            (job_id, since)):
+        job = dict(r)
+        if job["state"] == "done" and job.get("remote_name") == name:
+            return True
+        plan = episode_plan(job)
+        if any(x.get("state") == "done" and x.get("remote_name") == name
+               for x in (plan.get("episodes") or []) + (plan.get("extras") or [])):
+            return True
+    return False
 
 
 def forget_disc(fingerprint):
@@ -1077,6 +1219,27 @@ def row_span(e):
     return first, max(first, last)
 
 
+def filed_set_disc(key_of, key, fingerprint=None):
+    """The newest filed TV job from the same box set as this disc, or None.
+
+    `key_of` turns a volume label into its set key (tv.set_key). Filed jobs only: what a
+    person confirmed or let stand, and never a plan still waiting for them. Another disc
+    only, so that forgetting a disc really does make it start again.
+    """
+    if not key:
+        return None
+    rows = conn().execute(
+        # Season 0 is a bonus disc, which says nothing about the season of the next disc.
+        "SELECT disc_label, title, series_id, season, fingerprint, episode_plan FROM jobs "
+        "WHERE kind='tv' AND state='done' AND disc_label IS NOT NULL AND title IS NOT NULL "
+        "AND COALESCE(season, -1) <> 0 ORDER BY id DESC").fetchall()
+    for row in rows:
+        if key_of(row["disc_label"]) == key and (
+                not fingerprint or row["fingerprint"] != fingerprint):
+            return dict(row)
+    return None
+
+
 def season_start(series_id, season, series_name=None, disc=None, count=0):
     """Where this disc's numbering starts, and whether that is known or guessed.
 
@@ -1170,6 +1333,30 @@ def create_job(**fields):
     return cur.lastrowid
 
 
+def advance_job(job_id, **fields):
+    """`update_job`, unless the job has ended in the meantime. True if it was written."""
+    _encode_json(fields)
+    fields["updated_at"] = int(time.time())
+    keys = list(fields)
+    c = conn()
+    cur = c.execute("UPDATE jobs SET %s WHERE id=? AND state NOT IN (%s)"
+                    % (",".join("%s=?" % k for k in keys), ",".join("?" * len(FINAL_STATES))),
+                    [fields[k] for k in keys] + [job_id] + list(FINAL_STATES))
+    c.commit()
+    if "state" in fields:
+        _typical_changed()
+    return cur.rowcount > 0
+
+
+def open_episode_plans():
+    """The plans of seasons that may still have episodes to file: every one not done or
+    cancelled, except those another job carried on, which holds the same episodes."""
+    return [episode_plan(dict(r)) for r in conn().execute(
+        "SELECT * FROM jobs WHERE kind='tv' AND episode_plan IS NOT NULL "
+        "AND state NOT IN ('done','cancelled') "
+        "AND NOT (state='failed' AND COALESCE(error,'') LIKE '%Carried on by job%')")]
+
+
 def update_job(job_id, **fields):
     if not fields:
         return
@@ -1219,11 +1406,12 @@ def drive_busy():
 def next_sending_job(exclude=()):
     """The oldest job waiting to be pushed to the library, for the sender thread.
 
-    `exclude` is the jobs the sender is deliberately leaving alone for the moment --
-    the ones whose share isn't answering -- so that one of those does not stop every
-    job behind it.
+    `exclude` is the jobs the sender must leave alone for the moment: the ones whose
+    share isn't answering, so that one of those does not stop every job behind it, and
+    the ones the rip worker is still running, because a job it is filing itself looks
+    exactly like one waiting to be sent.
     """
-    ids = [int(i) for i in exclude]
+    ids = sorted({int(i) for i in exclude})     # this module has its own set()
     sql = ("SELECT * FROM jobs WHERE state='transferring' AND local_path IS NOT NULL "
            "AND bytes_sent=0")
     if ids:
@@ -1248,6 +1436,14 @@ def job_for_fingerprint(fingerprint, states=None):
     q += " ORDER BY id DESC LIMIT 1"
     row = conn().execute(q, args).fetchone()
     return dict(row) if row else None
+
+
+def outputs_done(fingerprint):
+    """What has been made from this disc and is in the library: {"mkv", "backup", ...}."""
+    if not fingerprint:
+        return frozenset()
+    return frozenset((r["output"] or "mkv") for r in conn().execute(
+        "SELECT output FROM jobs WHERE fingerprint=? AND state='done'", (fingerprint,)))
 
 
 def get_disc(fingerprint):

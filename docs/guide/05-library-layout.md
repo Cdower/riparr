@@ -57,6 +57,11 @@ and you can turn it into an ISO later without the drive. Plex doesn't play disc 
 so stick with MKV if Plex is your player. A backup always files as a film, box sets
 included — it's the disc, not its episodes.
 
+With **One ISO file** the folder holds `Film (Year).iso` instead of `BDMV` or `VIDEO_TS`.
+It is the same disc in one file, menus and extras included.
+With **Main title and full disc backup** the MKV goes where it always does and the backup
+goes under `Disc Backups/`, so your media server doesn't list the film twice.
+
 A backup never goes into a folder that already has something in it. If you already have
 `Blade Runner (1982)/` from an MKV rip, the backup goes beside it as
 `Blade Runner (1982) - Bluray/`.
@@ -153,6 +158,16 @@ page before it files anything. Set **When Riparr isn't sure about a season** to 
 to have DVDs filed without asking.
 
 The names come from [TVmaze](https://www.tvmaze.com), which needs no account.
+
+Guides can count the same show differently. TVmaze may split a 90-minute premiere into E01
+and E02, while TMDB, which Jellyfin and Plex read by default, has it as one
+episode, so every later number is one apart. If your media server shows the wrong titles, add
+a **TMDB API key** in Settings and Riparr numbers from TMDB instead.
+
+**A box set's bonus disc goes under the show.** A disc whose label matches a set you've
+already filed, but which isn't laid out like a season, has every title of two minutes or
+more ripped as a special, numbered after any specials the guide already lists, and held for
+you to check and name. A title of 75 minutes or longer means it's treated as a film instead.
 
 **Disc order and broadcast order don't always agree.** Firefly is the famous one: the
 disc opens with "Serenity", which aired last, so every episode guide numbers it S01E11.

@@ -287,7 +287,8 @@ IDLE_TICK = 1.0
 
 def _loop():
     started = time.time()
-    name, asked = None, 0.0
+    name, asked, shown = None, 0.0, None
+    pattern = None
     while True:
         if not available():
             # Keep looking, so an LED plugged in later works -- but compute nothing
@@ -296,17 +297,21 @@ def _loop():
                 return
             name = None
             continue
-        if _stop.wait(TICK):
+        # A colour that is not moving needs no animating: wake for the next state instead.
+        if _stop.wait(STATE_EVERY if name and pattern == "solid" else TICK):
             return
         try:
             now = time.time()
             if name is None or now - asked >= STATE_EVERY:
-                name, asked = current_state(), now
+                name, asked, shown = current_state(), now, None
                 if name != _last["state"]:
                     log.debug("LED -> %s", name)
                     _last["state"] = name
             colour, pattern = STATES.get(name, (OFF, "solid"))
-            _write(_scaled(colour, _level(pattern, now - started)))
+            want = _scaled(colour, _level(pattern, now - started))
+            if want != shown:            # `shown` is forgotten every STATE_EVERY, so a
+                shown = want             # light that missed one is right again in a second
+                _write(want)
         except Exception:
             # A thread that dies takes the LED with it for the rest of the uptime,
             # and nothing else notices. Carrying on with a wrong colour beats that.

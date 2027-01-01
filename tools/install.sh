@@ -42,7 +42,7 @@
 #   --undo                 run tools/uninstall.sh instead (see it for --purge)
 set -euo pipefail
 
-REPO_URL="${RIPARR_REPO_URL:-https://github.com/jackharvest/riparr}"
+REPO_URL="${RIPARR_REPO_URL:-https://github.com/cdower/riparr}"
 BRANCH="${RIPARR_BRANCH:-main}"
 INSTALL_DIR="${RIPARR_INSTALL_DIR:-/opt/riparr}"
 DATA_DIR=/var/lib/riparr
@@ -145,6 +145,27 @@ unset_default_kv() {   # key
   changed "$f: ${key} removed (back to the unit's default)"
 }
 
+# The port riparr.conf names, or 9797.
+#
+# Parsed, never sourced: `RIPARR_WIFI_SSID=Toucan Sandwich` run as shell executes
+# `Sandwich`, and set -e then ends the install before it starts (#13). It also runs as
+# root, from a partition anybody holding the card can edit. Same rule as conf_get in
+# packaging/riparr-firstboot.sh: the value is everything after the first `=`. The port
+# is the only line wanted here.
+conf_port() {   # riparr.conf (may be missing)
+  local p=""
+  if [ -f "$1" ]; then
+    p=$(sed -n 's/^[[:space:]]*RIPARR_PORT=//p' "$1" 2>/dev/null \
+        | tail -n 1 | tr -d '\r' | sed -e 's/[[:space:]]*$//' -e 's/^"\(.*\)"$/\1/') || p=""
+  fi
+  # 10#: a leading zero would otherwise be read as octal, and 08 as an error.
+  if [[ "$p" =~ ^[0-9]{1,5}$ ]] && (( 10#$p >= 1 && 10#$p <= 65535 )); then
+    echo "$((10#$p))"
+  else
+    echo 9797
+  fi
+}
+
 main() {
   parse_args "$@"
   [ "$(id -u)" = 0 ] || die "Run this with sudo:  sudo bash tools/install.sh"
@@ -165,12 +186,8 @@ main() {
     fi
   done
 
-  local PORT=9797
-  if [ -n "$BOOT" ] && [ -f "$BOOT/riparr.conf" ]; then
-    # shellcheck disable=SC1090
-    . "$BOOT/riparr.conf"
-    PORT="${RIPARR_PORT:-9797}"
-  fi
+  local PORT
+  PORT=$(conf_port "$BOOT/riparr.conf")
 
   [ -n "$MODE" ] || MODE=$(decide_mode "$BOOT" /proc/device-tree/model)
   settle_switches
@@ -355,13 +372,14 @@ SERVICE
   # (riparr-update.sh) to do the same for each release it downloads and verifies. See
   # packaging/riparr-update.sh and docs/security.md.
   #
-  # The two helpers that do this are installed first, from the tree being installed:
+  # The helpers that do this are installed first, from the tree being installed:
   # whoever runs `sudo bash tools/install.sh` has already decided to run this tree as
   # root. Every other helper and unit is installed by apply-system.sh, which refuses
   # anything in the tree that is not root-owned by then.
   install -d -o root -g root -m 0755 /usr/local/lib/riparr
   install -o root -g root -m 0755 "$SRC/packaging/riparr-update.sh" /usr/local/lib/riparr/riparr-update.sh
   install -o root -g root -m 0755 "$SRC/packaging/apply-system.sh" /usr/local/lib/riparr/apply-system.sh
+  install -o root -g root -m 0644 "$SRC/packaging/status-lib.sh" /usr/local/lib/riparr/status-lib.sh
   info "installing dependencies (a few minutes on a Zero 2 W)"
   RIPARR_INSTALL_DIR="$INSTALL_DIR" /usr/local/lib/riparr/riparr-update.sh \
       --from-tree "$SRC" --version "$VERSION" --no-restart \

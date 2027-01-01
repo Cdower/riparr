@@ -137,7 +137,7 @@ check("status() calls optical_drives exactly once", len(drive_calls), 1)
 # The key set of /api/status at 106d35a, before this change.
 BASE_KEYS = {"version", "hostname", "system", "storage", "optical", "clock", "wifi",
              "makemkv", "drives", "share", "setup_complete", "autorip", "duplicate",
-             "library", "led", "power"}
+             "library", "led", "power", "container", "health"}
 check("status() keeps every key it had", set(st), BASE_KEYS)
 check("autorip keeps its keys", set(st["autorip"]),
       {"enabled", "ready", "blockers", "checks", "requested"})

@@ -49,6 +49,25 @@ usually works.
 - **VLANs:** mDNS doesn't cross subnets. Your computer must be on the same network segment
   as the box.
 
+## Orange Pi Zero 2W: a red light and nothing else
+
+A solid red light, no picture over HDMI and nothing on the network means the board never
+got as far as Riparr. Two people have had this with Armbian's autumn 2026 builds, on cards
+that were written and checked correctly. Armbian replaces that image as it goes along, and
+some builds don't start on some boards.
+
+In this order:
+
+1. **Try another card and another power supply**, if you have them. They're the commoner
+   cause.
+2. **Write the card with the 2025 system.** In the Preparer's **Board** list, choose
+   **Orange Pi Zero 2W, with the 2025 system**. It downloads Armbian's May 2025 release
+   instead of their newest build. One owner's board started with a 2025 image. Riparr
+   itself hasn't been tested on it, so [say how it went](https://github.com/jackharvest/riparr/issues/32).
+3. **Use Orange Pi's own Debian** and
+   [install Riparr onto it](02-prepare-sd-card.md#a-board-that-already-runs-debian). That
+   one is known to work.
+
 ## It isn't auto ripping
 
 **Open `riparr.local` and read the checklist under the Auto Rip switch.** It lists every
@@ -82,6 +101,21 @@ disc.
 **Nothing on any disc:** the drive may not be enumerating. Check the web page — the
 dashboard reports whether a drive is present at all. If it isn't, that's a cable or power
 problem inside the box.
+
+## My USB drive isn't found
+
+Open **System → Status**. What it says under the drive splits this in two:
+
+- **Nothing on the USB bus.** The cable or the socket. Swap the two USB-C sockets, use a
+  USB-C to USB-A adapter with the drive's own cable instead of a C-to-C cable, and try a
+  cable you know carries data.
+- **Something is there, but it isn't a drive.** Nearly always power. A bus-powered drive
+  can wake up far enough to announce itself and no further. Put a **powered USB hub**
+  between the board and the drive.
+
+[Setting up an external drive](01-what-you-need.md#if-you-already-have-an-external-usb-drive)
+has the rest. Still nothing: **System → Log Files → Download diagnostics**, and attach the
+file to an issue.
 
 ## The box resets when I insert a disc
 
@@ -461,8 +495,8 @@ If Riparr itself isn't responding, a press still turns the box off within ten se
 
 ## Starting over
 
-**Settings → System → Export settings** first, if you can reach the box. Then re-flash the
-card and import the file after setup. Takes about a minute.
+Make a backup under **System → Backup** and download it first, if you can reach the box.
+Then re-flash the card, and upload and restore the file after setup. Takes about a minute.
 
 ## Reporting a bug
 
@@ -475,4 +509,4 @@ card and import the file after setup. Takes about a minute.
 
 ---
 
-[← Settings reference](07-settings-reference.md) · [Guide index](README.md)
+[← Settings reference](07-settings-reference.md) · [Guide index](README.md) · [Next: Docker and Unraid →](09-docker.md)

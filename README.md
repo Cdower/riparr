@@ -48,6 +48,10 @@ browser is there for when you want detail.
 
 Download the Preparer for whatever you're sitting at. Everything else happens from there.
 
+> **This is a fork, and it hasn't published a release yet.** The downloads below are the
+> original project's, and set up the original project's version. To run this one, use a
+> checkout: [a board that already runs Debian](docs/guide/02-prepare-sd-card.md#a-board-that-already-runs-debian).
+
 | Your computer | Download | Then |
 |---|---|---|
 | **macOS** | [riparr-preparer-macos.dmg](https://github.com/jackharvest/riparr/releases/latest/download/riparr-preparer-macos.dmg) | Open it, drag Riparr Preparer into Applications |
@@ -67,9 +71,15 @@ Riparr Preparer. One more dialog, click Open, and that's it — it won't ask aga
 **Keep anyway**. When Windows asks about the publisher, click **Run** — or, if it shows
 "Windows protected your PC", **More info → Run anyway**.
 
-**Linux:** it uses the web view your desktop already has (WebKitGTK). Ubuntu, Fedora and
-Mint desktops have it. If it opens nothing at all, install `gir1.2-webkit2-4.1`
-(Debian/Ubuntu) or `webkit2gtk4.1` (Fedora) and try again.
+**Linux:** Ubuntu 22.04, Mint 21, Debian 12, or anything newer. It uses the web view your
+desktop already has (WebKitGTK). Ubuntu, Fedora and Mint desktops have it. If it opens
+nothing at all, install `gir1.2-webkit2-4.1` (Debian/Ubuntu) or `webkit2gtk4.1` (Fedora)
+and try again.
+
+---
+
+**Already have a server with a disc drive?** Skip the box and
+[run Riparr in Docker or on Unraid](docs/guide/09-docker.md).
 
 ---
 
@@ -137,8 +147,9 @@ things a real PC has were never tried:
   disk, and the Preparer won't offer those. If your card doesn't show up, a USB card
   reader will.
 - **Display scaling above 100%** on Windows. The window should fit; if it doesn't, tell me.
-- **Linux on a normal Intel/AMD PC.** The ARM build was tested; the x64 one is built
-  the same way from the same code, but nobody has run it yet.
+- **Writing a card from Linux on a normal Intel/AMD PC.** That was tested with the ARM
+  build. The x64 one is built the same way from the same code, and its window is opened on
+  Ubuntu, Debian and Fedora before every release, but I haven't written a card with it.
 
 If you're first on any of these, [an issue](../../issues) with your OS version and card
 reader is genuinely useful.
@@ -162,9 +173,9 @@ release, check it, and run the installer from inside it. Never pipe a script fro
 network into a shell: it runs before anyone has looked at it, and this one runs as root.
 
 ```sh
-V=v0.7.0   # the release you want; see the releases page
-curl -fsSLO "https://github.com/jackharvest/riparr/releases/download/$V/riparr-server.tar.gz"
-curl -fsSLO "https://github.com/jackharvest/riparr/releases/download/$V/SHA256SUMS.txt"
+V=v0.9.0   # the release you want; see the releases page
+curl -fsSLO "https://github.com/cdower/riparr/releases/download/$V/riparr-server.tar.gz"
+curl -fsSLO "https://github.com/cdower/riparr/releases/download/$V/SHA256SUMS.txt"
 sha256sum --check --ignore-missing SHA256SUMS.txt    # must say riparr-server.tar.gz: OK
 tar xzf riparr-server.tar.gz
 sudo bash riparr/tools/install.sh                     # → http://riparr.local:9797
@@ -175,7 +186,7 @@ release was built by this repository's own workflow from a commit in it, verify 
 build attestation (needs [GitHub CLI](https://cli.github.com/)):
 
 ```sh
-gh attestation verify riparr-server.tar.gz --repo jackharvest/riparr
+gh attestation verify riparr-server.tar.gz --repo cdower/riparr
 ```
 
 Once installed, the box checks every later release the same way on its own: the

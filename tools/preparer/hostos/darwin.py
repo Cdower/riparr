@@ -406,41 +406,90 @@ def is_system_disk(info):
     return bool(info.get("Internal", False)) and not _truthy_removable(info.get("RemovableMedia"))
 
 
-def list_block_devices():
-    """Physical media, as facts. Classification is core's job.
+# The bus macOS reports for a card in a real SD slot, built in or not.
+_SD_BUS = "Secure Digital"
 
-    `physical`, not `external physical`: the built-in SD reader is internal to macOS
-    and the external listing drops it, which hid the one slot a MacBook has. The
-    startup disk and other fixed internal disks come back too and are marked
-    `internal` by is_system_disk, which core excludes.
-    """
+
+def _whole_disks(*scope):
+    """Whole-disk identifiers from `diskutil list`, e.g. ("external", "physical")."""
     try:
-        out = subprocess.run(
-            ["diskutil", "list", "-plist", "physical"],
-            capture_output=True).stdout
+        out = subprocess.run(["diskutil", "list", "-plist", *scope],
+                             capture_output=True).stdout
         disks = plistlib.loads(out).get("AllDisksAndPartitions", [])
     except Exception:
         return []
+    return [d["DeviceIdentifier"] for d in disks if d.get("DeviceIdentifier")]
+
+
+def _boot_disks():
+    """Every whole disk carrying / -- the APFS container and its physical stores.
+
+    None when it cannot be worked out, and the caller then lists no internal disk at
+    all: failing to see a card is recoverable, writing over the startup disk is not.
+    An APFS / that names no physical store is half an answer, and counts as none.
+    """
+    try:
+        info = plistlib.loads(subprocess.run(
+            ["diskutil", "info", "-plist", "/"], capture_output=True).stdout)
+    except Exception:
+        return None
+    stores = [s.get("APFSPhysicalStore") or ""
+              for s in info.get("APFSPhysicalStores") or []]
+    if not stores and info.get("FilesystemType") == "apfs":
+        return None
+    found = set()
+    for ident in [info.get("ParentWholeDisk") or ""] + stores:
+        m = re.match(r"disk\d+", ident)
+        if not m:
+            return None
+        found.add(m.group(0))
+    return found
+
+
+def list_block_devices():
+    """Physical media that could be a card, as facts. Classification is core's job.
+
+    `diskutil list external physical` excludes the startup disk -- and also the SD slot
+    built into a MacBook Pro, Mac Studio or Mac mini, which macOS files as Internal.
+    A card in that slot read as "No SD card found" with the card mounted in Finder. So
+    internal disks are asked for too, and kept only when they are removable media on
+    the Secure Digital bus and carry nothing of /. That is the same line linux.py
+    draws: removable media on an SD bus is not an internal disk.
+    """
+    boot = _boot_disks()
+    idents = _whole_disks("external", "physical")
+    if boot is not None:
+        idents += [i for i in _whole_disks("internal", "physical")
+                   if i not in idents and i not in boot]
     icons = _media_icons()
     res = []
-    for d in disks:
-        ident = d.get("DeviceIdentifier")
-        if not ident:
-            continue
+    for ident in idents:
         try:
             info = plistlib.loads(subprocess.run(
                 ["diskutil", "info", "-plist", ident], capture_output=True).stdout)
         except Exception:
+            continue
+        protocol = info.get("BusProtocol", "")
+        removable = _truthy_removable(info.get("RemovableMedia"))
+        card_slot = protocol == _SD_BUS and removable
+        internal = bool(info.get("Internal", False))
+        if internal and not card_slot:
+            # Asked for only to find a built-in card slot; anything else internal is
+            # not a candidate and is not reported.
             continue
         res.append({
             "id": ident,
             "size": info.get("TotalSize", 0),
             "name": (info.get("MediaName") or "?").strip(),
             "model": (info.get("IORegistryEntryName") or "").strip(),
-            "protocol": info.get("BusProtocol", ""),
-            "removable_media": _truthy_removable(info.get("RemovableMedia")),
+            "protocol": protocol,
+            "removable_media": removable,
             "ejectable": bool(info.get("Ejectable", False)),
-            "internal": is_system_disk(info),
+            # Belt and braces for a machine that reports oddly: the boot disk is never a
+            # candidate, and nor is a card slot when nobody knows which disk that is.
+            "internal": is_system_disk(info)
+                        or (boot is None and internal)
+                        or ident in (boot or ()),
             "virtual": info.get("VirtualOrPhysical") == "Virtual",
             "icon": icons.get(ident, ""),
         })
@@ -503,6 +552,10 @@ def unmount_disk(dev):
     raw device while anything is still mounted fails with EBUSY, which previously
     surfaced only as a dead `dd` and no explanation.
     """
+    # Disk numbers are handed out again when a card is swapped, and this runs as root
+    # some seconds after the list was made. The startup disk is refused here as well.
+    if dev in (_boot_disks() or ()):
+        return False, "%s is the disk this Mac runs from. Nothing was written." % dev
     node = block_device(dev)
     p = subprocess.run(["diskutil", "unmountDisk", node], capture_output=True, text=True)
     if p.returncode != 0:
@@ -562,8 +615,19 @@ def open_reader(dev):
     return open(raw_device(dev), "rb")
 
 
-def flush():
-    subprocess.run(["sync"])
+def flush(limit=60):
+    """`sync`, but not for ever.
+
+    It waits for every disk on the Mac, so a network share whose server has gone keeps it
+    from ever returning, and it can't be killed while it waits. The card doesn't depend on
+    it: the image goes to the raw device, which has no cache, and `diskutil eject` writes
+    out the boot partition. So after a while it is left to it.
+    """
+    try:
+        subprocess.Popen(["sync"], stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
+                         stderr=subprocess.DEVNULL).wait(timeout=limit)
+    except subprocess.TimeoutExpired:
+        pass
 
 
 def rescan_partitions(dev):

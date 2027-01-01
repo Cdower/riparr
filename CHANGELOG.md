@@ -10,6 +10,85 @@ bother updating.
 
 ## Unreleased
 
+**A forgotten password can be reset from the card again.** The guide has always said to
+put an empty `riparr-reset` file on the boot partition, and on a real box it did nothing:
+the service is not allowed to write there, so it could not take the file away and would
+not act on one it could not remove. Root now does that half just before the service
+starts. A reset also signs out every browser that was signed in before it.
+
+**Wrong passwords can no longer lock you out.** After 1,025 of them in a row, which a
+script gets through in under two hours, every sign-in failed until the box was restarted,
+yours included. (Behind a reverse proxy on another address, set `FORWARDED_ALLOW_IPS` too:
+see the Docker page of the guide.) Each address now also has its attempts taken one at a time, so sending guesses
+side by side no longer gets round the wait.
+
+**Backups and exported settings carry no secrets.** The file used to hold your Wi-Fi
+keys, email password, tokens, webhook addresses and the key that signs the login cookie.
+None of them go in any more. Restoring onto the same box changes nothing; on a new card
+the restore tells you which ones to type in again. Older backups still restore everything
+they contain. **Delete any old ones you have mailed or uploaded anywhere.** They still hold
+your Wi-Fi keys and passwords; the sign-in key in them stops working with this update,
+which is why **you will be asked to sign in again, once**.
+
+**A disc can't give your NAS orders.** A title or a file name with a `;` in it was read by
+the program that copies to network shares as the end of one command and the start of
+another. Names are cleaned on the way in and refused at the last step if anything was
+missed, and links on a data CD are thrown away instead of followed.
+
+**Updates come from this repository**, `cdower/riparr`, and not from the project it was
+forked from, whose releases this version's installer refuses. `RIPARR_REPO` still points
+a box somewhere else, and the update check now honours it as well.
+
+**A film appears in your library only when all of it is there.** An upload now goes up
+under a hidden name, its size is checked, and only then is it given its real one, so a
+media server can't index half a film and a power cut can't leave one behind. A NAS that
+won't take such a name is written to directly, as before.
+
+**A NAS that goes away is waited for.** If it drops in the middle of a film the rip stays
+on the card and is sent again when the NAS is back, instead of failing and needing Retry;
+after five drops on one film it does fail, and says the share keeps going away. A rip
+written straight to the library is no longer failed, or later deleted, because the box
+started up before the NAS did. And a restart in the middle of a transfer no longer files
+the same film a second time as "- DVD" with a warning about a different disc.
+
+**A bad disc can't stop the box ripping.** MakeMKV going silent, a drive that stops
+answering or a tray that never opens used to hold up every disc after it until a restart.
+Each is now given a limit: thirty minutes without a word or a byte for a read, thirty
+seconds for the tray. Cancel works during all of it, including while a disc is still being
+identified. A moment's database error no longer ends ripping or sending until a restart.
+
+**An update that doesn't start is taken back out.** After an update from the web page the
+box checks that the new version answers. If it never does, and the old one did, the old
+one is put back and the Updates page says so.
+
+**Quieter when it has nothing to do.** The temperature watcher started about 13,000
+small programs an hour for as long as the box was on; now it is about 1,000. It and the
+Wi-Fi watchdog read their settings when something has changed rather than every minute.
+Page requests are no longer written to the card's log, a browser tab you aren't looking
+at asks for nothing, a steady status light is set once a second instead of twenty times,
+and the service starts faster after an update.
+
+**A NAS that has stopped answering no longer stalls the page.** The queue, the library
+settings, Home Assistant and `/metrics` share one question to it with a five-second limit.
+
+Also: a failed backup, ISO or music rip no longer leaves its tens of gigabytes on the
+card; a film is kept if the power goes while its extras are being read; episodes carried
+over to a second attempt at a season are not tidied away while it still needs them; one
+press of the power button waits for the backup that goes with a film as well; pressing Rip as Auto Rip starts no longer starts two jobs; settings backups are
+written whole or not at all, and a damaged one says so; and a scratched data CD can't jam
+the tool that copies it.
+
+**A share's id can't steer root.** The script that mounts your library runs as root and
+used the id in the database as part of a path without checking it was a number.
+
+**A first install works again.** On a box that had never had Riparr the installer stopped
+at "Riparr could not be installed", because one of the files it needs wasn't put in place.
+
+Smaller ones: a token is no longer passed on when a notification or profiling server
+redirects; a folder or naming template with `..` or a command character is refused
+wherever it comes from; a looping automation can't queue up hundreds of tray presses; and
+the jobs that build releases can no longer publish or sign them.
+
 **Root never runs code the web service could have written.** Until now the in-app
 updater replaced `/opt/riparr` itself, as the unprivileged service account, and then
 asked a root unit to install the systemd units and helper scripts from the tree it had
@@ -211,6 +290,160 @@ it stopped is finished after you turn it back on. Hold it for a second to turn i
 The LED blinks white while it waits, and the web page shows what it's waiting for, with a
 button to cancel. A button on your enclosure can do the same: see *Adding a power button*
 in Troubleshooting.
+
+---
+
+## 0.9.0
+
+**Riparr runs in Docker,** on Unraid or any Linux server with an optical drive. You build
+the image yourself: [the guide page](docs/guide/09-docker.md) has the two commands. A folder on the same computer can be the
+library, with no network share needed. It has only been tried with a simulated drive so
+far, so if you use it with a real one, please say how it goes.
+
+**Upload a KEYDB.cfg from the web page.** Settings, General, under MakeMKV. For 4K discs,
+when MakeMKV can't fetch the keys by itself.
+
+**The finished-rip webhook says which files it made and where,** so another computer can
+pick them up and encode them. The settings reference has the details.
+
+**A disc you already have is refused at once.** The page used to hang, for minutes on some
+drives, while the drive's light blinked.
+
+**MQTT's eject button closes an open tray,** like the page's. Thanks to Maxklos.
+
+**A guide for boards that already run Debian,** and one for an Orange Pi Zero 2W that shows
+a red light and nothing else.
+
+**Preparer:**
+
+- **Linux: it starts on more than the newest Ubuntu.** 0.8.0 stopped with "OPENSSL_3.3.0 not
+  found" on Ubuntu 24.04 and Mint 22. It is for Ubuntu 22.04, Mint 21, Debian 12 or anything
+  newer. If yours doesn't open, it can't update itself: download it again.
+- **Windows: Raspberry Pi cards.** Writing one could end in "contents don't match" or
+  "Access is denied", because Windows opened the card halfway through. The card now stays
+  hidden from Windows until it is written and checked.
+- **Windows: it can update itself.** Until now it closed and nothing was replaced, so this
+  one time, download the new version yourself. The part that did it was a hidden script,
+  the kind of thing antivirus programs object to, and it's gone.
+- **It no longer hangs** when a box stops answering during setup, when Windows is asked to
+  forget an old card's key, or on a Mac or Linux PC with a network share that has gone
+  away.
+- **Mac: cards in a built-in SD slot are found.** Thanks to michaellunzer.
+- **Orange Pi Zero 2W: a second choice of system,** Armbian's 2025 release, for boards that
+  won't start the current one.
+
+---
+
+## 0.8.0
+
+**Choose which languages a rip keeps.** The four Tracks settings now work: audio
+languages, subtitle languages, forced subtitles and commentary. Out of the box every track
+is still kept. A disc with none of the languages you asked for keeps all its audio, so
+nothing comes out silent.
+
+**The film and the whole disc, from one insert.** Set Titles to **Main title and full disc
+backup** and Riparr rips the film or season, then backs up the disc, then ejects. Backups
+can also be saved as **one ISO file**. Either way it's the whole disc: menus, extras and
+all, with the copy protection removed.
+
+**A Blu-ray backup that lost a file now fails instead of passing.** If the library stopped
+answering partway through, MakeMKV dropped that file and said it had finished.
+
+**The wrong title with a changed minimum length.** With **Minimum title length** set above
+120 seconds, a rip could take a different title from the one chosen.
+
+**DVD box sets are read properly.** Premieres aren't mistaken for a play-all, cut-down
+copies aren't numbered as episodes, bonus discs and finale discs go where they belong, and
+a film that looked like two episodes is a film. A disc MakeMKV can't read stops with the
+reason instead of becoming an ISO of zeros. An optional TMDB key matches Jellyfin's and
+Plex's episode numbers. Thanks to JKutac.
+
+**On the episode plan:** changing the first episode, season or show renames the episodes
+too, any disc can be **filed as a film** instead, and a row can be marked as a special.
+Names you typed stay.
+
+**MQTT and Home Assistant.** Settings, Connect, MQTT. Job, progress, drive, library,
+temperature and health, plus an Auto Rip switch and an eject button. Off until you name a
+broker. Thanks to Maxklos.
+
+**Eject closes the tray too.** With the tray open the button reads **Close tray**. Thanks to
+Maxklos.
+
+**Older NASes:** a share that refuses the usual options ("Invalid argument") is tried again
+with plainer ones.
+
+**A guide for external USB drives,** and clearer advice when a drive isn't found.
+
+**Preparer:**
+
+- **Windows: "Access is denied" on a card that's been used before.** You don't have to wipe
+  the card first any more. Settings are also written when Windows gives the card no drive
+  letter.
+
+---
+
+## 0.7.2
+
+**Accented names reach your library intact.** Umlauts and other accented letters came
+out mangled in file names (`Ã¼` instead of `ü`), and the rip then failed its check.
+Thanks to Maxklos. Restart the box once after updating so its shares reconnect this
+way. Files that were already saved with a mangled name keep it.
+
+**Several discs waiting for a name no longer get mixed up.** With more than one waiting,
+the button on one disc could read another disc's boxes, so filing it failed with "Give it
+a season number" or "That order doesn't list the same episodes". Each disc now uses its
+own form. Thanks to Maxklos.
+
+**Folders can be typed with backslashes.** `Riparr\Movies` in a folder box is now read as
+`Riparr/Movies`. Before, the rip ran and then failed with "Invalid argument". If you
+already have one saved, updating fixes it.
+
+**A Wi-Fi name with a space no longer stops the installer.**
+
+**The Tracks settings say they don't work yet.** Audio languages, subtitle languages,
+forced subtitles and commentary are saved but don't change a rip. The page and the guide
+now say so.
+
+**Preparer:**
+
+- **Linux and Windows: updating from inside the app.** The download was deleted as the
+  window closed, before it could be installed. The old version can't fix itself, so
+  download 0.7.2 by hand this once.
+
+---
+
+## 0.7.1
+
+**Shares on older NASes now connect.** Riparr used to try SMB 3.1.1, 3.0 and 2.1 when
+connecting a share, and nothing older. NASes running an older Samba (Buffalo
+LinkStations, older WD and Zyxel units) speak SMB 2.0 at most, so the share's **Test**
+passed while the share itself never connected, and the page said the NAS was "probably
+asleep". Riparr now tries down to SMB 2.0, and SMB 1 as a last resort.
+
+**Data discs get their own share connected.** If data discs went to a different share
+from your films, that share was never connected, and data discs always went to the SD
+card first.
+
+**When a share won't connect, the page says why.** A wrong password, a share name the
+NAS doesn't have, an SMB version mismatch, or a NAS that isn't answering each get their
+own message under the share. Before, they all read "probably asleep". **Reconnect** also
+no longer says "Reconnected" while some of your shares are still down.
+
+**Download diagnostics.** One file to send when you need help, from **System → Log
+Files** or from under a share that won't connect. It has the logs, every attempt to
+connect a share with the NAS's own error, and whether the box can reach your NAS by name
+and on which ports. Passwords, keys and tokens are taken out before it's written, and
+nothing is sent anywhere unless you send it.
+
+**Preparer:**
+
+- **Linux: the window no longer opens blank.** On some machines (older Intel and NVIDIA
+  graphics especially) the Preparer showed its title bar and nothing inside. It now
+  turns off the two graphics features in the system's web view that cause that.
+- **The Preparer keeps a log.** `preparer-log.txt` in your `riparr-build` folder, with
+  the previous run kept beside it. If the Preparer won't start, that is the file to send.
+
+---
 
 ## 0.7.0
 

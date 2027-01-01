@@ -91,6 +91,15 @@ check "the status directory exists, root 0755" "$(stat -c '%u %a' "$RIPARR_STATU
 check "daemon-reload was asked for" "$(grep -c '^daemon-reload' "$CALLS")" "1"
 check "the slice is installed" "$(stat -c '%u %a' "$RIPARR_UNIT_DIR/riparr.slice")" "0 644"
 
+echo "a request is never created through a link the service planted"
+fresh; layout 1.0.0
+ln -s "$T/box/nologin" "$RIPARR_RUN_DIR/dvdtools.request"
+ln -s "$T/box/nologin" "$RIPARR_RUN_DIR/cdtools.request"
+run_apply >/dev/null
+check "nothing appeared where it pointed" "$([ -e "$T/box/nologin" ] || echo absent)" "absent"
+check "the request itself was made" "$([ -f "$RIPARR_RUN_DIR/dvdtools.request" ] && [ ! -L "$RIPARR_RUN_DIR/dvdtools.request" ] && echo yes)" "yes"
+check "the password-reset helper is installed" "$(stat -c '%u %a' "$RIPARR_LIB_DIR/password-reset.py")" "0 644"
+
 echo "a unit the service account could have written is refused, the rest still installs"
 fresh; layout 1.0.0; : > "$CALLS"
 chown "$OTHER" "$RIPARR_INSTALL_DIR/releases/1.0.0/packaging/riparr-reboot.service"

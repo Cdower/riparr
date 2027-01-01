@@ -62,6 +62,7 @@ chmod +x "$BIN"/*
 export PATH="$BIN:$PATH"
 
 export RIPARR_DB="$T/riparr.db" RIPARR_LIBRARY_MOUNT="$MOUNT" RIPARR_RUN_DIR="$T"
+export RIPARR_STATUS_DIR="$T/status"
 # The server's own interpreter when there is one (a checkout), else whatever python3
 # is on the path (CI, which installs the server's dependencies into it).
 PY="$REPO/server/.venv/bin/python"; [ -x "$PY" ] || PY=python3
@@ -86,6 +87,17 @@ check "the password file does not outlive the mount" "$(find "$T" -maxdepth 1 -n
 run
 check "a second run leaves it alone" "$(mounted)" "/srv/library //nas-a/Media;"
 check "a second run neither unmounts nor mounts" "$(calls)" ""
+
+check "and it is reported as connected" "$(cut -f1,2 "$T/status/mount-status.tsv" | tr '\t' ' ')" "$A 1"
+
+echo "a link the service planted beside its database is not written through"
+# The log and the status used to live in the service's own directory, and this runs as root.
+mkdir -p "$T/logs"; echo precious > "$T/victim"
+ln -s "$T/victim" "$T/logs/mount.txt"; ln -s "$T/victim" "$T/mount-status.tsv"
+ln -s "$T/victim" "$T/mount-status.tsv.tmp"; ln -s "$T/victim" "$T/logs/mount.txt.tmp"
+run
+check "the file it pointed at is untouched" "$(cat "$T/victim")" "precious"
+rm -rf "$T/logs" "$T/mount-status.tsv" "$T/mount-status.tsv.tmp"
 
 echo "the source is compared case-insensitively"
 : > "$STATE"; printf '%s\t%s\n' "$MOUNT" "//NAS-A/media" >> "$STATE"
@@ -142,6 +154,29 @@ dbpy "db.set('movie_share_id', None); db.set('tv_share_id', None); db.set('music
 run
 check "and nothing else was affected" "$(mounted)" "$BEFORE"
 
+echo "an id that is not a number never reaches a path"
+# The attack this stops: a second share whose id climbs out of the library's folder, so
+# that root mounts a stranger's server over its own helpers.
+cp "$RIPARR_DB" "$T/evil.db"
+for f in -wal -shm; do [ -e "$RIPARR_DB$f" ] && cp "$RIPARR_DB$f" "$T/evil.db$f"; done
+( cd "$REPO/server" && RIPARR_DB="$T/evil.db" RIPARR_APPLIANCE=0 "$PY" - ) <<'PYEOF'
+from riparr import db
+c = db.conn()
+rows = [dict(r) for r in c.execute("SELECT * FROM shares")]
+c.execute("DROP TABLE shares")
+c.execute("CREATE TABLE shares (%s)" % ",".join(rows[0]))
+rows.append(dict(rows[0], id="x/../../evil", host="203.0.113.5", is_default=0))
+for r in rows:
+    c.execute("INSERT INTO shares VALUES (%s)" % ",".join("?" * len(r)), list(r.values()))
+c.execute("REPLACE INTO settings (key, value) VALUES ('movie_share_id', '\"x/../../evil\"')")
+c.commit()
+PYEOF
+: > "$STATE"
+WHY=$(RIPARR_DB="$T/evil.db" bash "$REPO/tools/mount-library.sh" 2>&1 >/dev/null)
+check "it is refused by name" "$(grep -c 'its id is not a number' <<< "$WHY")" "1"
+check "only the real share is mounted" "$(mounted)" "$BEFORE"
+check "and no folder was made for it" "$([ -e "$T/evil" ] || [ -e "$T/srv/evil" ] || echo none)" "none"
+
 echo "a credential handed to the unit replaces the database's password for the default"
 : > "$STATE"; rm -f "$T/last-cred"
 run
@@ -159,6 +194,7 @@ touch "$T/umount-fails"
 run
 rm -f "$T/umount-fails"
 check "the stuck mount is left, nothing is stacked on it" "$(mounted)" "/srv/library //stale/Old;"
+check "and the page is told that share is not connected" "$(cut -f2 "$T/status/mount-status.tsv")" "0"
 echo
 if [ "$FAILED" = 1 ]; then echo "FAILED"; exit 1; fi
 echo "all good"

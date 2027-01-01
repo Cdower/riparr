@@ -55,7 +55,9 @@ def _started():
     that is mid-way between two of these states.
     """
     return [j["id"] for j in db.list_jobs(
-        states=("identifying", "ripping", "transferring", "verifying"), limit=50)]
+        states=("identifying", "ripping", "transferring", "verifying"), limit=50)] + [
+        # The backup that goes with a film, whose disc was kept in for it.
+        j["id"] for j in db.list_jobs(states=("queued",), limit=50) if j.get("beside")]
 
 
 def _unfinished(ids):
@@ -113,6 +115,14 @@ def reset():
         _fired_at = None
         _committed.clear()
         _state.update(mode=None, since=None, fired=False, error=None)
+
+
+def commit_child(parent, child):
+    """A started job has queued its other half -- the backup that goes with a film. A
+    press that promised to finish the one has promised both."""
+    with _lock:
+        if _state["mode"] == AFTER_RIP and parent in _committed:
+            _committed.add(child)
 
 
 def request(kind):

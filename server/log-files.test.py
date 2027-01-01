@@ -17,6 +17,7 @@ sys.path.insert(0, HERE)
 
 _tmp = tempfile.mkdtemp(prefix="riparr-log-files-test-")
 os.environ["RIPARR_DB"] = os.path.join(_tmp, "test.db")
+os.environ["RIPARR_STATUS_DIR"] = os.path.join(_tmp, "status")   # not this machine's own
 os.environ["RIPARR_APPLIANCE"] = "0"
 
 from riparr import db  # noqa: E402

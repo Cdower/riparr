@@ -15,7 +15,7 @@ import tempfile
 import threading
 import time
 
-from . import platform as P
+from . import container as CT, platform as P
 
 SMB_PORT = 445
 
@@ -88,6 +88,25 @@ class BadPath(ValueError):
     """A share or folder that cannot be turned into somewhere to write."""
 
 
+_UNSAFE = re.compile(r'[;"*?\x00-\x1f\x7f]')
+
+
+def _q(path):
+    """`path` as one quoted argument inside an `smbclient -c` string, or BadPath.
+
+    smbclient splits that string at every `;` *before* it looks at quotes, so quoting
+    does not contain one: a disc called `a;deltree Movies` would have been two commands.
+    `*` and `?` are masks to `del` and `ls`. Names are cleaned long before they get here
+    (rip.sanitise, music.copy_data_disc); this is the check that nothing was missed, and
+    it refuses rather than repairs, because a path changed here is no longer the path
+    the job recorded.
+    """
+    if _UNSAFE.search(path):
+        raise BadPath("%r can't be used on a network share: a name there can't contain "
+                      "; \" * ? or control characters." % path)
+    return '"%s"' % path
+
+
 def normalise(share, path=""):
     r"""Turn whatever somebody typed into (share, folder) that smbclient can use.
 
@@ -125,6 +144,9 @@ def normalise(share, path=""):
 
 def describe(host, share, path=""):
     """The UNC path a share and folder add up to, for showing back to the user."""
+    if P.local_share({"host": host}):
+        sub = "/".join(x for x in (share, path) if x).partition("/")[2]
+        return "/".join(x for x in (P.LIBRARY_MOUNT, sub) if x)
     tail = "/".join(x for x in (share, path) if x)
     return "//%s/%s" % (host, tail) if tail else "//%s" % host
 
@@ -218,7 +240,12 @@ def test_write(host, share, path, username="", password=""):
     store the same thing this proved -- and normalisation can move a segment from one
     field to the other.
     """
+    if P.local_share({"host": host}):
+        share, path = normalise(CT.SHARE, "%s/%s" % (share, path))
+        share, path = CT.split(path.split("/") if path else [])
+        return CT.test_write(P.LIBRARY_MOUNT, share, path)
     share, path = normalise(share, path)
+    _q(path)                              # refused here, before anything is written
     token = "riparr-write-test-%d" % int(time.time())
     body = "Riparr write test. Safe to delete.\n%s\n" % token
 
@@ -260,11 +287,11 @@ def test_write(host, share, path, username="", password=""):
             walk, cmds = "", []
             for seg in remote_dir.split("/"):
                 walk = "%s/%s" % (walk, seg) if walk else seg
-                cmds.append('mkdir "%s"' % walk)
+                cmds.append("mkdir %s" % _q(walk))
             subprocess.run(base + [";".join(cmds)],
                            capture_output=True, text=True, timeout=45)
 
-        p = subprocess.run(base + ['put "%s" "%s"' % (local, remote)],
+        p = subprocess.run(base + ["put %s %s" % (_q(local), _q(remote))],
                            capture_output=True, text=True, timeout=45)
         if p.returncode != 0:
             return {"ok": False, "stage": "write",
@@ -272,7 +299,7 @@ def test_write(host, share, path, username="", password=""):
                                       username)}
 
         back = local + ".back"
-        p = subprocess.run(base + ['get "%s" "%s"' % (remote, back)],
+        p = subprocess.run(base + ["get %s %s" % (_q(remote), _q(back))],
                            capture_output=True, text=True, timeout=45)
         if p.returncode != 0:
             return {"ok": False, "stage": "readback",
@@ -280,7 +307,7 @@ def test_write(host, share, path, username="", password=""):
                                       username)}
         verified = os.path.exists(back) and open(back).read() == body
 
-        subprocess.run(base + ['del "%s"' % remote], capture_output=True, timeout=30)
+        subprocess.run(base + ["del %s" % _q(remote)], capture_output=True, timeout=30)
         for f in (local, back):
             try:
                 os.unlink(f)
@@ -385,6 +412,29 @@ def _mock_path(host, share, remote):
     return p
 
 
+PART = ".riparr-part"       # a hidden name, for a file that is still on its way
+
+# smbclient says this when the remote file could not be created at all.
+_NOT_OPENED = re.compile(r"NT_STATUS_\w+ opening remote file")
+# What a share that has gone away looks like, as opposed to one that said no.
+_GONE = re.compile(r"CONNECTION_(?:DISCONNECTED|RESET|REFUSED|ABORTED)|IO_TIMEOUT|"
+                   r"HOST_UNREACHABLE|NETWORK_UNREACHABLE|NETWORK_NAME_DELETED|"
+                   r"UNEXPECTED_NETWORK_ERROR|BAD_NETWORK_NAME|did not respond")
+
+
+# What a share says about a name that is simply not there.
+_NOT_THERE = re.compile(r"NO_SUCH_FILE|OBJECT_(?:NAME|PATH)_NOT_FOUND|NOT_A_DIRECTORY")
+
+
+class NoAnswer(Exception):
+    """The share could not be asked. Not the same as "there is nothing of that name",
+    and treating it as that is how somebody's file gets overwritten."""
+
+
+def _gone_away(error):
+    return bool(_GONE.search(error or ""))
+
+
 class Transport:
     """One share, opened once, used for the length of a transfer.
 
@@ -395,6 +445,12 @@ class Transport:
     """
 
     supports_follow_copy = False        # see the note above; gated on R8
+
+    def __new__(cls, share):
+        # A folder mapped into a container answers the same calls without a network.
+        if P.local_share(share):
+            return CT.FolderTransport(P.LIBRARY_MOUNT, share)
+        return super().__new__(cls)
 
     def __init__(self, share):
         self.host = share["host"]
@@ -467,7 +523,7 @@ class Transport:
         cmds = []
         for part in parts:
             path = "%s/%s" % (path, part) if path else part
-            cmds.append('mkdir "%s"' % path)
+            cmds.append("mkdir %s" % _q(path))
         if cmds:
             self._run(";".join(cmds))
         return True
@@ -482,7 +538,7 @@ class Transport:
             p = _mock_path(self.host, self.share, self._remote(name))
             return os.path.getsize(p) if os.path.exists(p) else None
         remote = self._remote(name)
-        rc, out, _ = self._run('ls "%s"' % remote, timeout=45)
+        rc, out, _ = self._run("ls %s" % _q(remote), timeout=45)
         if rc != 0:
             return None
         base = remote.split("/")[-1]
@@ -494,6 +550,21 @@ class Transport:
             if m:
                 return int(m.group(1))
         return None
+
+    def taken(self, name):
+        """Is there anything at this name? Raises NoAnswer when the share can't say."""
+        if P.MOCK:
+            if not self.reachable():
+                raise NoAnswer(name)
+            return os.path.exists(_mock_path(self.host, self.share, self._remote(name)))
+        rc, out, err = self._run("ls %s" % _q(self._remote(name)), timeout=45)
+        if rc == 0:
+            return True
+        # An old or unusual server may put "not there" in words of its own, so anything
+        # unrecognised is settled by whether the share answers at all.
+        if _NOT_THERE.search(out + err) or (not _gone_away(out + err) and self.reachable()):
+            return False
+        raise NoAnswer(name)
 
     # One entry of an `ls` listing: name, attribute letters (possibly none), size, then
     # the date, which starts with a weekday. Anchoring on the weekday is what lets a
@@ -522,6 +593,7 @@ class Transport:
                     p = os.path.join(d, f)
                     out[os.path.relpath(p, base).replace(os.sep, "/")] = os.path.getsize(p)
             return out
+        _q(remote)                        # the one `*` below is ours, not the disc's
         rc, text, _ = self._run('recurse ON; ls "%s/*"' % remote, timeout=300)
         if rc != 0:
             return {}
@@ -541,66 +613,143 @@ class Transport:
                 out[full[len(remote) + 1:]] = size
         return out
 
-    def put(self, local_path, name, progress=None, cancel=None, poll=4.0):
-        """Upload a whole file, reporting progress by watching it grow.
+    def put(self, local_path, name, progress=None, cancel=None, poll=15.0):
+        """Upload a whole file under a hidden name, check its size, then rename it.
+
+        A film that is half there must never carry the film's name: a media server
+        indexes it, somebody plays it, and after a power cut nothing on the share says
+        it is not the real one. So the name appears only once every byte is known to
+        have arrived. Any failure leaves the library as it was. `dropped` in the answer
+        says the share went away rather than refused; rip._share_dropped reads it.
 
         `progress(bytes_sent, bytes_total)` is called from a watcher thread roughly
-        every `poll` seconds. Without it the queue shows a bar that does not move for
+        every `poll` seconds. Each one is a new connection to the NAS, so not often, but
+        without it the queue shows a bar that does not move for
         three hours, which reads as a hang and gets the cable pulled -- the exact
         failure the amber LED exists to prevent.
         """
         total = os.path.getsize(local_path)
         remote = self._remote(name)
-        self.mkdirs(os.path.dirname(name) or "")
+        _q(remote)                        # before its folder is made, not after
+        folder, _, leaf = name.rpartition("/")
+        part = "%s.%s%s" % (folder + "/" if folder else "", leaf, PART)
+        self.mkdirs(folder)
+        if cancel is not None and cancel.is_set():
+            return {"ok": False, "error": "Cancelled"}
 
         stop = threading.Event()
+        growing = [part]                  # the name to watch: see the fallback below
+        untouched = False                 # certain that nothing was put at `name`
 
         def watch():
             while not stop.wait(poll):
                 try:
-                    n = self.size(name)
+                    n = self.size(growing[0])
                 except Exception:
                     continue
-                if n is not None and progress:
+                if n is not None and progress and not stop.is_set():
                     progress(min(n, total), total)
 
         watcher = threading.Thread(target=watch, name="riparr-put-watch", daemon=True)
         watcher.start()
         try:
-            if P.MOCK:
-                dest = _mock_path(self.host, self.share, remote)
-                with open(local_path, "rb") as src, open(dest, "wb") as out:
-                    while True:
-                        if cancel is not None and cancel.is_set():
-                            return {"ok": False, "error": "Cancelled"}
-                        chunk = src.read(1 << 20)
-                        if not chunk:
-                            break
-                        out.write(chunk)
-                        out.flush()
-                        time.sleep(0.02)      # a visible, unhurried mock transfer
-                if progress:
-                    progress(total, total)
-                return {"ok": True, "bytes": total, "target": self.describe(name)}
-
-            if cancel is not None and cancel.is_set():
-                return {"ok": False, "error": "Cancelled"}
-            rc, out, err = self._run('put "%s" "%s"' % (local_path, remote),
-                                     timeout=max(600, int(total / (200 * 1024)) + 600),
-                                     cancel=cancel)
-            if cancel is not None and cancel.is_set():
-                # smbclient was killed mid-write, so a truncated file with the film's
-                # name is on the share. Left there it is what somebody browsing the
-                # library opens, and what _avoid_clobbering steps around next time.
-                self.delete(name)
-                return {"ok": False, "error": "Cancelled"}
-            if rc != 0:
-                return {"ok": False, "error": _clean(err or out)}
-            if progress:
-                progress(total, total)
-            return {"ok": True, "bytes": total, "target": self.describe(name)}
+            error = self._send(local_path, part, total, cancel)
+            if error and _NOT_OPENED.search(error):
+                # Some NASes refuse names that start with a dot, or ones this long. The
+                # file was never created, so nothing has been spent: send it under its
+                # own name, as every version before this one did.
+                growing[0] = name
+                error = self._send(local_path, name, total, cancel)
+            elif error:
+                untouched = True
+            else:
+                error = self._rename(part, name)
+                if error and not _gone_away(error):
+                    # A share that lets a file be made and not renamed. The name has to
+                    # be written directly or not at all.
+                    self.delete(part)
+                    growing[0] = name
+                    error = self._send(local_path, name, total, cancel)
         finally:
             stop.set()
+            # Joined, so that a last report cannot land after the caller has moved the
+            # job on. Bounded, because the report it is in may be asking a dead share.
+            watcher.join(timeout=2)
+        if cancel is not None and cancel.is_set():
+            return {"ok": False, "error": "Cancelled"}
+        if error:
+            return {"ok": False, "error": _clean(error), "dropped": _gone_away(error),
+                    "untouched": untouched}
+        if progress:
+            progress(total, total)
+        return {"ok": True, "bytes": total, "target": self.describe(name)}
+
+    def _send(self, local_path, name, total, cancel):
+        """Write one file to `name` and check it arrived whole. None, or what went wrong
+        -- with nothing of it left behind, as far as the share will still listen."""
+        if P.MOCK:
+            error = self._mock_send(local_path, name, cancel)
+        else:
+            rc, out, err = self._put(local_path, self._remote(name),
+                                     timeout=max(600, int(total / (200 * 1024)) + 600),
+                                     cancel=cancel)
+            error = (err or out or "smbclient exited with %s" % rc) if rc != 0 else None
+        if not error:
+            got = self.size(name)
+            if got == total:
+                return None
+            error = ("The share has %s of %d bytes." % (got, total) if got is not None
+                     else "The share did not respond when asked what had arrived.")
+        if not _NOT_OPENED.search(error):
+            self.delete(name)
+        return error
+
+    def _rename(self, part, name):
+        """Give a finished upload its name, replacing what is there (that is Re-rip)."""
+        if P.MOCK:
+            a, b = (_mock_path(self.host, self.share, self._remote(n)) for n in (part, name))
+            os.replace(a, b)
+            return None
+        cmd = "rename %s %s" % (_q(self._remote(part)), _q(self._remote(name)))
+        rc, out, err = self._run(cmd + " -f")
+        if rc == 0:
+            return None
+        if _gone_away(err or out):
+            return err or out
+        # Older servers have no replace-on-rename, so the old file goes first. It is the
+        # one that was about to be overwritten, and the new one is already whole.
+        self.delete(name)
+        rc, out, err = self._run(cmd)
+        return None if rc == 0 else (err or out or "The share would not rename the file.")
+
+    def _mock_send(self, local_path, name, cancel):
+        dest = _mock_path(self.host, self.share, self._remote(name))
+        with open(local_path, "rb") as src, open(dest, "wb") as out:
+            while True:
+                if cancel is not None and cancel.is_set():
+                    return "Cancelled"
+                chunk = src.read(1 << 20)
+                if not chunk:
+                    return None
+                out.write(chunk)
+                out.flush()
+                time.sleep(0.02)          # a visible, unhurried mock transfer
+
+    def _put(self, local_path, remote, timeout, cancel):
+        """`put`, for a file whose own name may be one smbclient cannot be given.
+
+        MakeMKV names its output after the disc, so the staged file can carry a `;` even
+        though the name it is filed under never does. It is sent through a link with a
+        name of ours rather than refused for a name nobody will ever see.
+        """
+        if not _UNSAFE.search(local_path):
+            return self._run("put %s %s" % (_q(local_path), _q(remote)),
+                             timeout=timeout, cancel=cancel)
+        with tempfile.TemporaryDirectory(prefix="riparr-put-") as d:
+            link = os.path.join(d, "file")
+            os.symlink(os.path.abspath(local_path), link)
+            return self._run("put %s %s" % (_q(link), _q(remote)),
+                             timeout=timeout, cancel=cancel)
 
     def fetch(self, name, local_path):
         if P.MOCK:
@@ -610,7 +759,7 @@ class Transport:
             with open(src, "rb") as a, open(local_path, "wb") as b:
                 b.write(a.read())
             return {"ok": True}
-        rc, out, err = self._run('get "%s" "%s"' % (self._remote(name), local_path),
+        rc, out, err = self._run("get %s %s" % (_q(self._remote(name)), _q(local_path)),
                                  timeout=1800)
         if rc != 0:
             return {"ok": False, "error": _clean(err or out)}
@@ -622,7 +771,7 @@ class Transport:
             if os.path.exists(p):
                 os.unlink(p)
             return True
-        self._run('del "%s"' % self._remote(name), timeout=60)
+        self._run("del %s" % _q(self._remote(name)), timeout=60)
         return True
 
     def reachable(self):
@@ -633,6 +782,10 @@ class Transport:
 
     def describe(self, name):
         return "//%s/%s/%s" % (self.host, self.share, self._remote(name))
+
+    def inside(self, name):
+        """Where a library file is within the share, folder of the library included."""
+        return self._remote(name)
 
 
 def verify_remote(transport, name, local_path, expect_sha=None, progress=None,
@@ -744,8 +897,10 @@ def verify_remote_tree(transport, name, local_dir, progress=None, mode="quick"):
 
 
 def sha256_file(path, progress=None, chunk=1 << 20):
+    """The file's SHA-256. `progress(done, total)` at most once a second: each call is a
+    database write on the card, and a fast disk used to cause hundreds of them."""
     h = hashlib.sha256()
-    done = 0
+    done, told = 0, 0.0
     total = os.path.getsize(path)
     with open(path, "rb") as f:
         while True:
@@ -754,6 +909,8 @@ def sha256_file(path, progress=None, chunk=1 << 20):
                 break
             h.update(b)
             done += len(b)
-            if progress:
+            now = time.monotonic()
+            if progress and (now - told >= 1 or done >= total):
+                told = now
                 progress(done, total)
     return h.hexdigest()

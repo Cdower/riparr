@@ -86,9 +86,9 @@ job = new_job("PARKED_S02_D01")
 _identify = rip._identify
 
 
-def identify_then_press(j, s):
+def identify_then_press(j, s, cancelled=None):
     # The press arrives while the rip is under way, as it does on the box.
-    out = _identify(j, s)
+    out = _identify(j, s, cancelled)
     power.request("double")
     return out
 
@@ -102,6 +102,22 @@ check("nothing sent yet", parked["bytes_sent"] or 0, 0)
 check("still on the card", os.path.isdir(parked["local_path"] or ""), True)
 check("nothing in the library", share_files(), [])
 check("power is no longer waiting on it", power.waiting_on(), [])
+
+print("a film and its backup are one promise")
+power.reset()
+film = db.create_job(state="ripping", title="Film", fingerprint="fp-both")
+power.request("single")
+backup = db.create_job(state="queued", title="Film", output=rip.BACKUP, beside=film)
+check("a disc nobody had started is not waited for", power.may_start(backup), False)
+power.commit_child(film, backup)
+check("the other half of one that had is", (power.may_start(backup),
+      backup in power.waiting_on()), (True, True))
+power.reset()
+power.request("single")
+check("and so is one already queued when the button is pressed", power.may_start(backup), True)
+db.update_job(film, state="cancelled")
+db.update_job(backup, state="cancelled")
+power.reset()
 
 print("after the restart, recover() keeps it and the sender finishes it")
 power.reset()                            # a reboot forgets the pending shutdown

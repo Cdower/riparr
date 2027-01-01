@@ -87,6 +87,30 @@ try:
                               for i in (1, 2, 3)], ["1", "1", "1"])
     check("normal", json.load(open(status))["state"], "normal")
 
+    print("the setting is read again only when the database has changed")
+    proc.terminate()
+    proc.wait()
+    db, asked = os.path.join(root, "riparr.db"), os.path.join(root, "asked")
+    py = os.path.join(root, "py")
+    with open(py, "w") as f:
+        f.write('#!/bin/sh\necho x >> "%s"\necho 1\n' % asked)
+    os.chmod(py, 0o755)
+    open(db, "w").close()
+    live = dict(env, RIPARR_DB=db, RIPARR_PYTHON=py, RIPARR_THERMAL_INTERVAL="20",
+                PATH=os.path.join(root, "bin") + ":" + env["PATH"])
+    del live["RIPARR_THERMAL_COOL_SETTING"]
+    os.makedirs(os.path.join(root, "bin"))
+    with open(os.path.join(root, "bin", "sleep"), "w") as f:
+        f.write("#!/bin/sh\nexec /bin/sleep 0.05\n")       # 20 seconds, as it believes
+    os.chmod(os.path.join(root, "bin", "sleep"), 0o755)
+    proc = subprocess.Popen(["sh", os.path.join(HERE, "thermal.sh")], env=live,
+                            stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+    settle(1.5)
+    check("once in several minutes of nothing", read(asked).count("x"), 1)
+    open(db + "-wal", "w").write("a write")
+    settle(1.5)
+    check("and once more after a write", read(asked).count("x"), 2)
+
     print("the floor runs even with the setting off")
     proc.terminate()
     proc.wait()

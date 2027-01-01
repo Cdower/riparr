@@ -20,7 +20,7 @@ import subprocess
 import threading
 import time
 
-from . import drives as DRV, optical as OPT
+from . import container as CT, drives as DRV, optical as OPT
 
 def _is_appliance():
     """Are we running on the box, or on a development machine?
@@ -44,6 +44,11 @@ def _is_appliance():
 
 IS_APPLIANCE = _is_appliance()
 MOCK = not IS_APPLIANCE
+
+# Real hardware, but somebody else's: docker/Dockerfile sets this. The host keeps the
+# power button, the network and the updates, so those are refused here in words that say
+# where they went, and a mapped folder can be the library (container.py).
+IS_CONTAINER = IS_APPLIANCE and os.environ.get("RIPARR_CONTAINER") == "1"
 
 
 # Every cached function registers its store here, so `_ttl_clear` can empty them all at
@@ -113,6 +118,8 @@ def board_temp():
     if MOCK:
         v = os.environ.get("RIPARR_MOCK_TEMP")
         return float(v) if v else None
+    if IS_CONTAINER:
+        return None             # the host's own chips, which are the host's to cool
     best = None
     for z in glob.glob("/sys/class/thermal/thermal_zone*/temp"):
         raw = _read(z).strip()
@@ -146,7 +153,8 @@ def system_status():
             "board": "orangepizero2w",
             "mock": True,
         }
-    model = _read("/proc/device-tree/model").strip("\x00").strip()
+    model = ("Docker container" if IS_CONTAINER else
+             _read("/proc/device-tree/model").strip("\x00").strip())
     mem = {}
     for line in _read("/proc/meminfo").splitlines():
         k, _, v = line.partition(":")
@@ -168,7 +176,7 @@ def system_status():
         "uptime_seconds": int(float(_read("/proc/uptime").split()[0] or 0)),
         "memory_total_mb": total,
         "memory_used_mb": total - avail,
-        "cpu_temp_c": float(m.group(1)) if m else None,
+        "cpu_temp_c": float(m.group(1)) if m and not IS_CONTAINER else None,
         "thermal": thermal_status(),
         # No vcgencmd means no throttle telemetry, which is not the same as throttled.
         "throttled": ("0x0" not in thr) if thr else False,
@@ -178,6 +186,13 @@ def system_status():
         "board": os.environ.get("RIPARR_BOARD") or None,
         "mock": False,
     }
+
+
+def container_info():
+    """What the page needs to know about running in a container, or None on the box."""
+    if not IS_CONTAINER:
+        return None
+    return {"library": LIBRARY_MOUNT, "library_mapped": CT.mapped(LIBRARY_MOUNT, LIBRARY_MOUNT)}
 
 
 def storage_status():
@@ -552,6 +567,10 @@ def optical_diagnosis(drives=None):
     if drives is None:
         drives = optical_drives()
     ports = usb_host_ports()
+    if IS_CONTAINER:
+        summary, hint = CT.drive_problem() or (None, None)
+        return {"drives": drives, "usb": [], "hint": hint, "summary": summary,
+                "ports": ports, "fixable": None}
     if drives:
         return {"drives": drives, "usb": [], "hint": None, "ports": ports,
                 "fixable": None}
@@ -560,8 +579,10 @@ def optical_diagnosis(drives=None):
     fixable = None
     if usb:
         hint = ("Something is attached to USB, but nothing is presenting itself as an "
-                "optical drive: %s. If that is the drive's adapter, it may need its own "
-                "power, or it may be in a mode that hides the disc."
+                "optical drive: %s. That is nearly always power: a USB drive or adapter "
+                "can wake up far enough to announce itself and no further. Put a powered "
+                "USB hub between the board and the drive, or use the drive's own power "
+                "supply or second USB plug if it has one."
                 % ", ".join("%s (%s)" % (d["name"], d["id"]) for d in usb))
     else:
         hint = ("Nothing at all is attached to the USB bus — not the drive, not "
@@ -611,6 +632,10 @@ CLOCK_FLOOR = 1755000000        # 2025-08-12
 
 
 def boot_dir():
+    if IS_CONTAINER:
+        # No card to put a file on. The mapped settings folder is the same proof: only
+        # somebody with the computer itself can leave a file there.
+        return os.path.dirname(os.environ.get("RIPARR_DB", "/config/riparr.db"))
     for d in BOOT_DIRS:
         if os.path.isdir(d):
             return d
@@ -699,6 +724,8 @@ def power_action(action):
                        "on this box (RIPARR_ALLOW_POWER=0).")
     if MOCK:
         return True, "%s (simulated)" % action
+    if IS_CONTAINER:
+        return False, CT.POWER
     if not power_available():
         return False, ("This copy of Riparr was installed before restart and shutdown "
                        "existed. Re-run sudo bash /opt/riparr/tools/install.sh to add "
@@ -756,6 +783,8 @@ def usb_host_fix():
     """
     if MOCK:
         return True, "Reconfiguring both USB-C sockets (simulated)"
+    if IS_CONTAINER:
+        return False, CT.USB
     if not usb_host_available():
         return False, ("This copy of Riparr was installed before the USB-C fix existed. "
                        "Re-run sudo bash /opt/riparr/tools/install.sh to add it.")
@@ -790,6 +819,11 @@ def usb_host_fix():
 LIBRARY_MOUNT = os.environ.get("RIPARR_LIBRARY_MOUNT", "/srv/library")
 
 
+def local_share(share):
+    """Is this share a folder mapped into the container, rather than one on a NAS?"""
+    return bool(IS_CONTAINER and share and share.get("host") == CT.LOCAL_HOST)
+
+
 def library_mount(share=None):
     """The local path a given share is mounted at.
 
@@ -797,7 +831,11 @@ def library_mount(share=None):
     an installed unit file and into every box already running. A second share -- films
     on the NAS, box sets on the spare drive -- gets `/srv/library-<id>` beside it.
     """
-    if not share or share.get("is_default"):
+    if IS_CONTAINER and share and not local_share(share):
+        # Never the mapped folder, default share or not: a rip meant for a NAS must not
+        # end up on the computer because something happens to be mounted there.
+        return "/srv/library-%d" % int(share["id"])
+    if not share or share.get("is_default") or local_share(share):
         return LIBRARY_MOUNT
     return "%s-%d" % (LIBRARY_MOUNT, int(share["id"]))
 
@@ -813,6 +851,8 @@ def library_mounted(share=None):
     mount = library_mount(share)
     if MOCK:
         return os.path.isdir(mount) and os.access(mount, os.W_OK)
+    if local_share(share):
+        return CT.ready(mount, CT.folder(mount, share))[0]
     try:
         if not os.path.ismount(mount):
             return False
@@ -821,8 +861,69 @@ def library_mounted(share=None):
     return os.access(mount, os.W_OK)
 
 
+def mount_status():
+    """{share_id: {ok, at, smb, addr, error}} from the last mount attempt, or {}.
+
+    {} on a box whose mount script predates the file, which reads as "no reason known"
+    -- the honest answer there, and the same thing the page said before this existed.
+    """
+    out = {}
+    try:
+        with open(MOUNT_STATUS, encoding="utf-8", errors="replace") as f:
+            lines = f.read().splitlines()
+    except OSError:
+        return out
+    for line in lines:
+        parts = (line.split("\t") + [""] * 6)[:6]
+        try:
+            sid = int(parts[0])
+        except ValueError:
+            continue
+        out[sid] = {"ok": parts[1] == "1",
+                    "at": int(parts[2]) if parts[2].isdigit() else None,
+                    "smb": parts[3] or None, "addr": parts[4] or None,
+                    "error": parts[5] or None}
+    return out
+
+
+# mount.cifs speaks in errno numbers. These are the ones a home network produces, said
+# the way somebody standing next to their NAS can act on. Order matters: the first match
+# wins, and "Host is down" from the kernel usually means "no dialect in common", not a
+# machine that is off -- the LinkStation case.
+_MOUNT_REASONS = (
+    (("could not find",),
+     "Riparr could not find that machine by name. Try its IP address instead of its name."),
+    (("error(13)", "Permission denied"),
+     "The NAS turned down the username or password when Riparr tried to connect the share. "
+     "Check the account can open this share, and re-enter the password if it changed."),
+    (("error(2)", "No such file"),
+     "The NAS says there is no share by that name. Check the first part of the path after "
+     "the machine name — that part must be a share the NAS offers, not a folder inside one."),
+    (("error(95)", "error(112)", "Dialect", "Operation not supported", "Host is down"),
+     "The NAS answered, but it and Riparr could not agree on a version of Windows file "
+     "sharing (SMB). If the NAS has an SMB setting, turn on SMB 2 or 3."),
+    (("error(110)", "error(115)", "error(113)", "timed out", "No route"),
+     "The NAS did not answer. It may be asleep, off, or on a different network."),
+    (("error(111)", "Connection refused"),
+     "The NAS refused the connection. Windows file sharing (SMB) may be turned off on it."),
+)
+
+
+def mount_reason(error):
+    """A sentence for a mount.cifs error, or None when there is nothing to explain."""
+    if not error:
+        return None
+    for needles, sentence in _MOUNT_REASONS:
+        if any(n in error for n in needles):
+            return sentence
+    return "The share would not connect: " + error.strip()
+
+
 def library_status(share=None):
     """What the interface needs to say about direct-to-library writing."""
+    if IS_CONTAINER and share is None:
+        from . import db        # there is no one mount that stands for the default share
+        share = db.default_share()
     mount = library_mount(share)
     mounted = library_mounted(share)
     free = None
@@ -832,7 +933,57 @@ def library_status(share=None):
             free = st.f_bavail * st.f_frsize
         except OSError:
             free = None
-    return {"mount": mount, "mounted": mounted, "free_bytes": free}
+    out = {"mount": mount, "mounted": mounted, "free_bytes": free}
+    if IS_CONTAINER and share and not mounted:
+        out["reason"] = (CT.ready(mount, CT.folder(mount, share))[1] if local_share(share)
+                         else CT.SMB)
+        return out
+    last = mount_status().get(int(share["id"])) if share and share.get("id") else None
+    if last:
+        out["smb"] = last["smb"]
+        out["checked_at"] = last["at"]
+        if not mounted:
+            out["error"] = last["error"]
+            out["reason"] = mount_reason(last["error"])
+    return out
+
+
+# Asking a share whose NAS has gone away can block for minutes, in the kernel, where
+# nothing can interrupt it. So anything that only wants to show the answer asks through
+# here: on a thread of its own, one at a time for each share, for LIBRARY_WAIT seconds
+# at the most. The rip engine asks directly, because it is about to write there.
+LIBRARY_WAIT = 5.0
+LIBRARY_FRESH = 3.0           # the page, MQTT and /metrics share one answer for this long
+
+_library_lock = threading.Lock()
+_library_probes = {}          # (share id, mount) -> (thread, answer dict, when it was asked)
+
+
+def library_probe_forget():
+    """Ask again next time: something has just been done that changes the answer."""
+    with _library_lock:
+        for key in [k for k, p in _library_probes.items() if not p[0].is_alive()]:
+            del _library_probes[key]
+
+
+def library_probe(share=None):
+    """`library_status()`, or "it isn't answering" when it doesn't in time."""
+    key = (share and share.get("id"), library_mount(share))
+    with _library_lock:
+        probe = _library_probes.get(key)
+        if probe is None or (not probe[0].is_alive()
+                             and time.monotonic() - probe[2] >= LIBRARY_FRESH):
+            answer = {}
+            t = threading.Thread(target=lambda: answer.update(library_status(share)),
+                                 name="riparr-library-probe", daemon=True)
+            probe = _library_probes[key] = (t, answer, time.monotonic())
+            t.start()
+    t, answer, asked = probe
+    t.join(max(0, asked + LIBRARY_WAIT - time.monotonic()))
+    if t.is_alive() or not answer:
+        return {"mount": library_mount(share), "mounted": False, "free_bytes": None,
+                "reason": "Your library share isn't answering."}
+    return dict(answer)
 
 
 # ─────────────────────── how fast is this card, really? ───────────────────────
@@ -915,19 +1066,25 @@ def card_speed(sample=SPEED_SAMPLE):
 # A DVD sector is 2048 bytes, so every offset and length here is a multiple of it;
 # O_DIRECT on a block device rejects anything else.
 _SECTOR = 2048
-_FLASH_CHUNK = 256 * 1024          # big enough that one read is audible head movement
+# One SCSI command's worth. The kernel split a 256 KB read into three, and a drive that
+# cannot read a disc spends about nine seconds failing each one.
+_FLASH_CHUNK = 64 * 1024
+_FLASH_SLOW = 3.0                  # seconds; a read this late means the drive is struggling
 
 # (on_seconds, off_seconds) per blink, then the gap before the group repeats. Three
 # short flashes is deliberately unlike the steady flicker of a rip in progress.
 DUPLICATE_PATTERN = {"blinks": 3, "on": 0.22, "off": 0.22, "gap": 0.55, "groups": 3}
 
 
-def drive_flash(device="/dev/sr0", blinks=3, on=0.22, off=0.22, gap=0.55, groups=3):
+def drive_flash(device="/dev/sr0", blinks=3, on=0.22, off=0.22, gap=0.55, groups=3,
+                stopped=lambda: False):
     """Blink the drive's own activity light by reading the disc in a rhythm.
 
     Returns {"ok", "message", "sectors"} -- `sectors` is how far the block layer says
     the drive actually read, which is the only evidence available that anything
-    happened. Nobody here can see the light.
+    happened. Nobody here can see the light. "struggled" is set when it gave up because
+    a read failed or took too long: each of those can hold the drive for half a minute,
+    and nine blinks of them held a disc for over four. `stopped` is asked between reads.
 
     Never raises. A drive that is busy, empty, or refuses O_DIRECT simply reports that
     it could not blink; this is a courtesy signal and nothing depends on it.
@@ -957,25 +1114,35 @@ def drive_flash(device="/dev/sr0", blinks=3, on=0.22, off=0.22, gap=0.55, groups
             fd = os.open(device, os.O_RDONLY)
 
         offset = 0
+        # Stay inside the first 512 MB. Every real disc has data there, and seeking past
+        # the end of a short disc only earns I/O errors.
+        limit = 512 * 1024 * 1024
         for _ in range(max(1, groups)):
             for _ in range(max(1, blinks)):
                 # Hold the drive busy for the whole "on" period. One read is over in
                 # milliseconds; a light that flickers for 4 ms is a light nobody sees.
                 until = time.monotonic() + on
                 while time.monotonic() < until:
+                    if stopped():
+                        return {"ok": False, "sectors": 0,
+                                "message": "Stopped flashing the drive light."}
+                    t0 = time.monotonic()
                     try:
-                        os.preadv(fd, [buf], offset)
-                    except OSError:
-                        # Past the end of a short disc, or a bad sector. Go back to the
-                        # start rather than leaving the offset stranded -- otherwise
-                        # every remaining flash fails instantly and the light, having
-                        # blinked once, simply stops.
-                        offset = 0
-                        break
+                        got = os.preadv(fd, [buf], offset)
+                    except OSError as e:
+                        took = time.monotonic() - t0
+                        if offset and took < _FLASH_SLOW and limit != offset:
+                            # The end of a short disc, or a scrambled DVD sector, both
+                            # refused at once. Go round again below it.
+                            limit, offset = offset, 0
+                            break
+                        return _flash_gave_up(device, before, "failed (%s)" % e, took)
+                    took = time.monotonic() - t0
+                    # The first read may be waiting for a disc that had stopped spinning.
+                    if took > (_FLASH_SLOW if offset else 4 * _FLASH_SLOW):
+                        return _flash_gave_up(device, before, "was slow", took)
                     offset += _FLASH_CHUNK
-                    # Stay inside the first 512 MB. Every real disc has data there, and
-                    # seeking past the end of a short disc only earns I/O errors.
-                    if offset > 512 * 1024 * 1024:
+                    if not got or offset >= limit:
                         offset = 0
                 time.sleep(off)
             time.sleep(gap)
@@ -1001,6 +1168,13 @@ def drive_flash(device="/dev/sr0", blinks=3, on=0.22, off=0.22, gap=0.55, groups
             "sectors": read,
             "message": ("Flashed the drive light (%d sectors read)." % read) if read
                        else "The reads never reached the drive, so the light did not move."}
+
+
+def _flash_gave_up(device, before, what, took):
+    return {"ok": False, "struggled": True,
+            "sectors": max(0, _sr_sectors_read(device) - before),
+            "message": "Stopped flashing the drive light: a read %s after %.1f s."
+                       % (what, took)}
 
 
 def _sr_sectors_read(device="/dev/sr0"):
@@ -1030,12 +1204,11 @@ def close_tray(device="/dev/sr0", wait=25):
     if MOCK:
         return True, "Tray closed (simulated)"
     try:
-        p = subprocess.run(["eject", "-t", device], capture_output=True, text=True)
+        rc, said = _eject_tool("-t", device)
     except OSError as e:
         return False, "Riparr could not close the tray (%s)." % e
-    if p.returncode != 0:
-        return False, ((p.stderr or p.stdout).strip()
-                       or "The drive would not pull the tray in.")
+    if rc != 0:
+        return False, said or "The drive would not pull the tray in."
     if not wait:
         return True, "Tray closed."
     # Closing returns long before the disc is readable -- a DVD takes 15-25 s to spin
@@ -1060,48 +1233,92 @@ def close_tray(device="/dev/sr0", wait=25):
                    "Put the disc in and try again.")
 
 
-def tray_gesture(device="/dev/sr0", cycles=2):
+def tray_gesture(device="/dev/sr0", cycles=2, move=None):
     """Say something by opening and closing the tray -- the loudest thing this box owns.
 
     Unmissable across a room, and it is machinery, so it is deliberately restrained:
     a couple of cycles, not a drum solo. The tray is left **open** at the end, because
     whatever the box was trying to say, the user's disc is theirs to take back.
+
+    `move` makes each movement, and returns None once the gesture has been called off.
     """
     if MOCK:
         return {"ok": True, "message": "Tray gesture (simulated)"}
+    move = move or (lambda fn, *a, **k: fn(*a, **k))
     ok = True
     for i in range(max(1, cycles)):
-        r = eject(device)
+        r = move(eject, device)
+        if r is None:
+            return {"ok": False, "message": "Stopped moving the tray."}
         ok = ok and r.get("ok")
         time.sleep(1.2)
         if i < cycles - 1:
-            done, _ = close_tray(device, wait=0)
-            ok = ok and done
+            done = move(close_tray, device, wait=0)
+            if done is None:
+                return {"ok": False, "message": "Stopped moving the tray."}
+            ok = ok and done[0]
             time.sleep(1.2)
     return {"ok": ok, "message": "Opened the tray %d times." % max(1, cycles)}
 
 
-def duplicate_signal(device="/dev/sr0", mode="flash"):
+def duplicate_signal(device="/dev/sr0", mode="flash", stopped=lambda: False, move=None):
     """Tell somebody with no screen that this disc is already in their library.
 
     Ordering matters: the light can only be blinked while the disc is still in the
     drive, so that happens first and the eject follows. Returns a message describing
     what was actually done, which is not always what was asked -- a flash that never
-    reached the drive falls back to the tray rather than silently doing nothing.
+    reached the drive falls back to the tray rather than silently doing nothing. One
+    that gave up on a struggling drive does not: opening and closing the tray would have
+    it read that disc again, and the eject to come is signal enough.
     """
     if mode == "off":
         return {"ok": True, "message": "No physical signal (turned off)."}
     out = []
     flashed = False
     if mode in ("flash", "both"):
-        r = drive_flash(device, **DUPLICATE_PATTERN)
+        r = drive_flash(device, stopped=stopped, **DUPLICATE_PATTERN)
         flashed = r.get("ok")
         out.append(r.get("message"))
+        if r.get("struggled") or stopped():
+            return {"ok": False, "message": " ".join(x for x in out if x)}
     if mode == "tray" or mode == "both" or (mode == "flash" and not flashed):
         if mode == "flash":
             out.append("Falling back to the tray.")
-        out.append(tray_gesture(device).get("message"))
+        out.append(tray_gesture(device, move=move).get("message"))
     return {"ok": True, "message": " ".join(x for x in out if x)}
+
+
+def stop_process(proc, grace=15):
+    """Terminate, then kill, then give up on a child: True once it is gone.
+
+    Every wait has a limit. A process stuck in the kernel on a drive that has stopped
+    answering does not die of SIGKILL either, and waiting for it was how one bad disc
+    could stop the box ripping until somebody restarted it.
+    """
+    for end, wait in ((proc.terminate, grace), (proc.kill, 10)):
+        if proc.poll() is not None:
+            return True
+        try:
+            end()
+            proc.wait(timeout=wait)
+        except (subprocess.TimeoutExpired, OSError):
+            continue
+    return proc.poll() is not None
+
+
+TRAY_TIMEOUT = 30
+
+
+def _eject_tool(*args):
+    """Run `eject`, for as long as a tray can take. (exit status or None, what it said)."""
+    proc = subprocess.Popen(["eject"] + list(args), stdout=subprocess.PIPE,
+                            stderr=subprocess.PIPE, text=True)
+    try:
+        out, err = proc.communicate(timeout=TRAY_TIMEOUT)
+    except subprocess.TimeoutExpired:
+        stop_process(proc, grace=2)
+        return None, "the drive did not answer"
+    return proc.returncode, (err or out).strip()
 
 
 def eject(device="/dev/sr0"):
@@ -1109,15 +1326,43 @@ def eject(device="/dev/sr0"):
     if MOCK:
         return {"ok": True, "message": "Tray ejected (simulated)"}
     try:
-        p = subprocess.run(["eject", device], capture_output=True, text=True)
+        rc, said = _eject_tool(device)
     except OSError as e:
         # Giving the disc back is a courtesy; it is never the point of the job. This
         # used to raise straight through the failure handler that called it, so a box
         # without /usr/bin/eject reported "No such file or directory: 'eject'" as the
         # reason a rip failed -- masking the real error entirely and costing a session.
         return {"ok": False, "message": "Riparr could not open the tray (%s)." % e}
-    return {"ok": p.returncode == 0,
-            "message": (p.stderr or p.stdout).strip() or "Tray ejected"}
+    if rc is None:
+        return {"ok": False, "message": "Riparr could not open the tray (%s)." % said}
+    return {"ok": rc == 0, "message": said or "Tray ejected"}
+
+
+def tray_open(device="/dev/sr0"):
+    """True only when the drive says its tray is open. Unsure counts as closed."""
+    return not MOCK and OPT.tray_status(device)[1] == "open"
+
+
+def tray_button(device="/dev/sr0"):
+    """What the Eject button does: open the tray, or pull it back in if it is open.
+
+    The box has no button of its own, so the page is the only way to move the tray --
+    and it could only ever open it. Somebody across the house who wanted a disc read
+    again had to walk over and push the tray in by hand. One button, both directions,
+    decided here from the drive rather than from whatever the page last rendered.
+
+    Only an answer of "open" closes. A drive that cannot say where its tray is gets
+    the eject it always got, which is the direction that hands a disc back.
+
+    The close does not wait for the disc to be read: the disc watcher picks it up
+    exactly as it does a tray pushed in by hand.
+    """
+    if tray_open(device):
+        ok, message = close_tray(device, wait=0)
+        return {"ok": ok, "action": "close",
+                "message": "Tray closed. Give the drive a moment to read the disc."
+                           if ok else message}
+    return dict(eject(device), action="eject")
 
 
 # ─────────────────────────────── wi-fi ───────────────────────────────
@@ -1161,6 +1406,11 @@ def wifi_status():
                 "signal_dbm": -52, "band": "2.4", "freq_mhz": 2437,
                 "bitrate_mbps": 72.2, "ip": "192.168.1.84",
                 "iface": "wlan0", "mode": "client"}
+    if IS_CONTAINER:
+        # The host's connection, whatever sort it is. If this page can be read, it works.
+        return {"connected": True, "ssid": None, "signal": None, "signal_dbm": None,
+                "band": None, "freq_mhz": None, "bitrate_mbps": None,
+                "ip": _ip(), "iface": None, "mode": "container"}
 
     iface = _wifi_iface() or "wlan0"
     base = {"connected": False, "ssid": None, "signal": None, "signal_dbm": None,
@@ -1301,6 +1551,10 @@ WIFI_UNIT = "/etc/systemd/system/riparr-wifi.path"
 # The legacy path is still looked at, for one window: a box that has just updated,
 # where the helpers that wrote the old place have not been replaced yet.
 STATUS_DIR = os.environ.get("RIPARR_STATUS_DIR", "/run/riparr-status")
+# What tools/mount-library.sh last said about each share, written by root after every
+# mount attempt (id, ok, epoch, SMB version, address, error), and everything it logged.
+MOUNT_STATUS = os.path.join(STATUS_DIR, "mount-status.tsv")
+MOUNT_LOG = os.path.join(STATUS_DIR, "mount.txt")
 
 
 def read_status(name, as_json=True):
@@ -1429,6 +1683,10 @@ def system_components():
     if MOCK:
         return {"components": [], "ok": True, "missing": 0, "stale": 0,
                 "repairable": False, "mock": True}
+    if IS_CONTAINER:
+        # Both halves come in one image, so they cannot drift apart.
+        return {"components": [], "ok": True, "missing": 0, "stale": 0,
+                "repairable": False, "container": True}
     out, missing, stale = [], 0, 0
     for name, kind, why, required in SYSTEM_COMPONENTS:
         target = os.path.join(UNIT_DIR if kind == "unit" else HELPER_DIR, name)
@@ -1596,6 +1854,8 @@ def wifi_apply():
         _MOCK_WIFI["state"] = {"phase": "done", "at": int(time.time()), "detail": "",
                                "message": "Connected to %s" % nets[0]["ssid"]}
         return {"ok": True, "message": "Applied (simulated)"}
+    if IS_CONTAINER:
+        return {"ok": False, "error": CT.WIFI}
     if not wifi_bridge_available():
         return {"ok": False,
                 "error": "This copy of Riparr was installed before it could change "
@@ -1661,6 +1921,8 @@ def wifi_connect(ssid, password):
     box those really are the same thing: the list is what survives a reboot, and a
     connection that does not is a connection that strands the box.
     """
+    if IS_CONTAINER:
+        return {"ok": False, "message": CT.WIFI}
     from . import db
     nets = [n for n in (db.get("wifi_networks") or []) if n.get("ssid") != ssid]
     nets.insert(0, {"ssid": ssid, "psk": wifi_psk(ssid, password),

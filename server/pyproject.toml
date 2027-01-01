@@ -13,6 +13,8 @@ dependencies = [
     "passlib>=1.7",
     "itsdangerous>=2.1",
     "python-multipart>=0.0.9",
+    # MQTT, for Home Assistant. Pure Python, and 2.0 is where the callback API settled.
+    "paho-mqtt>=2.0",
 ]
 
 [dependency-groups]
@@ -24,7 +26,7 @@ package = false
 
 [tool.ty.environment]
 python-version = "3.11"
-# updater-swap.test.py puts ../tools/preparer on sys.path for `core`.
+# updater-door.test.py puts ../tools/preparer on sys.path for `core`.
 extra-paths = ["../tools/preparer"]
 
 [tool.ty.analysis]

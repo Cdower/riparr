@@ -31,14 +31,16 @@ retire. `Transport.supports_follow_copy` is the seam; when it goes True, only
 """
 import json
 import os
+import queue
 import re
 import shutil
+import sqlite3
 import subprocess
 import threading
 import time
 
 from . import db, tv, led as LED, notify, platform as P, power, shares as SH, system as SY
-from . import backup as BK, music as MU, wikidata as WD
+from . import backup as BK, music as MU, tracks as TR, wikidata as WD
 
 log = SY.component("Rip")
 
@@ -59,6 +61,8 @@ DEFAULT_MIN_TITLE = 120
 # which may have changed since.
 BACKUP = "backup"
 MKV = "mkv"
+# Not an output but a `rip_mode`: one of each, from one insert. See _chain_backup.
+BOTH = "both"
 
 
 def _already_have(known, want=None):
@@ -70,15 +74,32 @@ def _already_have(known, want=None):
     """
     if not known or not known.get("ripped_at"):
         return False
-    if want is None:
-        want = BACKUP if (_settings() or {}).get("rip_mode") == BACKUP else MKV
     prior = db.get_job(known["job_id"]) if known.get("job_id") else None
-    return ((prior or {}).get("output") or MKV) == want
+    made = (prior or {}).get("output") or MKV
+    if want is None:
+        mode = (_settings() or {}).get("rip_mode")
+        if mode == BOTH:
+            # A film or season is done when it has both. Anything else (a data disc, a
+            # disc of music) only ever makes one thing.
+            have = _made(known.get("fingerprint")) | {made}
+            return {MKV, BACKUP} <= have or not have & {MKV, BACKUP}
+        want = BACKUP if mode == BACKUP else MKV
+    return made == want
+
+
+def _made(fingerprint):
+    return set(db.outputs_done(fingerprint))
 
 _wake = threading.Event()
 _send_wake = threading.Event()
 _stop = threading.Event()
 _cancel = {}                    # job id -> threading.Event, for a cancel mid-flight
+# Jobs the rip worker is running, which the sender must leave alone. In direct mode the
+# worker files a film itself, and marks it "transferring" while it does -- the state the
+# sender looks for. Found on a DVD ripped in direct mode: both threads filed the same film, the
+# sender took the worker's own file for another disc's copy, warned "saved as ... - DVD"
+# (it wasn't), failed, and the worker then marked the job done over the failure.
+_worker_jobs = set()
 
 # "The next time you see this disc, rip it anyway." Set by Re-rip, consumed by whichever
 # path gets to the disc first.
@@ -134,6 +155,10 @@ def _watch_discs():
     seen = None
     while not _stop.wait(3):
         try:
+            if signalling():
+                # The tray may be opening and closing to say "you have this one", and
+                # that is not somebody putting a disc in.
+                continue
             drives = P.optical_drives()
             # Auto Rip's own state is part of what "changed" means. Otherwise the
             # obvious sequence -- put the disc in, notice nothing happens, go and turn
@@ -191,8 +216,39 @@ def _autorip_ready(drives=None):
 
 # ─────────────────────────────── queueing ───────────────────────────────
 
+# Held from "is the drive busy" until the job row that makes it busy exists. Auto Rip and
+# the button otherwise both find the drive free and start two scans of one disc. The
+# loser waits, then finds the winner's row. Longer than the slowest thing done under it,
+# the first LibreDrive probe of a 4K disc.
+_claim_lock = threading.Lock()
+CLAIM_WAIT = 160
+
+
+class _Claim:
+    """The lock above, released early once the row exists and harmlessly again at the end."""
+
+    def __init__(self):
+        self.held = _claim_lock.acquire(timeout=CLAIM_WAIT)
+
+    def release(self):
+        if self.held:
+            self.held = False
+            _claim_lock.release()
+
+
 def enqueue(force=False, expect=None, manual=False):
-    """Queue the disc currently in the tray. Returns (job_id, reason_if_not).
+    """Queue the disc currently in the tray. Returns (job_id, reason_if_not)."""
+    claim = _Claim()
+    if not claim.held:
+        return None, "Riparr is already working on a disc."
+    try:
+        return _enqueue(claim, force=force, expect=expect, manual=manual)
+    finally:
+        claim.release()
+
+
+def _enqueue(claim, force=False, expect=None, manual=False):
+    """`enqueue`, holding `claim` until the job row exists.
 
     `force` is the "Re-rip" path: it skips the duplicate check, which is the only
     thing standing between a user and forty minutes they have already spent. `expect`
@@ -268,6 +324,9 @@ def enqueue(force=False, expect=None, manual=False):
             else:
                 return None, _refuse_duplicate(quick, d, label)
 
+    if not hold_disc(d["device"]):
+        return None, "There's no disc in the tray."
+
     # The row exists *before* the slow part, not after. `fingerprint()` reads the disc
     # structure through makemkvcon, which is minutes on a real drive -- and while it
     # ran there was no job, so the queue had nothing to draw and sat on "Rip this disc"
@@ -285,6 +344,7 @@ def enqueue(force=False, expect=None, manual=False):
         manual=1 if manual else 0,
         state="identifying", phase=_reading_phase(disc_family(d)),
         mode=None, bytes_total=int(d.get("size_bytes") or 0))
+    claim.release()                      # drive_busy() answers from here on
 
     # The identify stage opens *here*, not in `_identify`. The scan is minutes long and
     # it happens inside enqueue -- the worker's later call is a cache hit -- so timing
@@ -297,7 +357,8 @@ def enqueue(force=False, expect=None, manual=False):
         """Has the user cancelled this row while enqueue was busy?
 
         The scan below holds this thread for minutes, and cancel() has no event to
-        set for it -- all it can do is mark the row. This used to write 'queued'
+        set for it -- all it can do is mark the row, which the scan looks at about once
+        a second. This used to write 'queued'
         straight over that mark and wake the worker, so the disc the user had just
         cancelled was ripped. The row is the only channel, so it is read back
         before anything is built on it.
@@ -327,7 +388,11 @@ def enqueue(force=False, expect=None, manual=False):
             db.update_job(job_id, **fields)
 
     try:
-        fp = fingerprint(d, on_progress=scan_progress)
+        fp = fingerprint(d, on_progress=scan_progress, cancelled=_cancelled)
+    except Cancelled:
+        log.info("Job %d: cancelled while the disc was being read", job_id)
+        db.stage_end(job_id)
+        return None, "Cancelled while the disc was being read."
     except UnreadableDisc as e:
         log.info("Job %d: %s", job_id, e)
         _abandon(str(e))
@@ -368,9 +433,85 @@ def enqueue(force=False, expect=None, manual=False):
     db.stage_end(job_id)
     if _cancelled():
         return None, "Cancelled while the disc was being read."
-    db.update_job(job_id, state="queued", phase="Waiting to start")
+    fields = {}
+    if not force and _settings().get("rip_mode") == BOTH:
+        have = _made(fp)
+        if MKV in have and BACKUP not in have:
+            # The MKV is in the library already, so only the backup is missing.
+            mkv = db.job_for_fingerprint(fp, states=["done"])
+            fields = {"output": BACKUP, "beside": (mkv or {}).get("id"),
+                      "title": _disc_title(mkv) if mkv else None, "confirmed": 1}
+    db.update_job(job_id, state="queued", phase="Waiting to start", **fields)
     _wake.set()
     return job_id, None
+
+
+def _disc_title(job):
+    """What to call the whole disc a finished job came from."""
+    title = job.get("title") or job.get("disc_label") or "Unknown"
+    if (job.get("kind") or "movie") == "tv":
+        plan = db.episode_plan(job)
+        bits = [plan.get("series") or title]
+        if job.get("season") is not None:
+            bits.append("Season %d" % int(job["season"]))
+        if plan.get("disc"):
+            bits.append("Disc %d" % int(plan["disc"]))
+        elif job.get("disc_label"):
+            bits.append("(%s)" % pretty_label(job["disc_label"]))
+        return " ".join(bits)
+    return "%s (%s)" % (title, job["year"]) if job.get("year") else title
+
+
+def _chain_backup(job, s):
+    """Queue the whole-disc backup that goes with an MKV, while the disc is still in.
+
+    A second job rather than a second half of this one, so each keeps its own progress,
+    its own verification and its own retry: a backup that fails costs the backup, and
+    the film is already in the library. It reads the disc a second time. Making the MKV
+    out of the backup instead would read the disc once, but on this hardware the backup
+    is on the NAS by then, and reading it back while writing the MKV over the same Wi-Fi
+    is slower than the drive.
+    """
+    if (s.get("rip_mode") != BOTH or (job.get("output") or MKV) != MKV
+            or (job.get("kind") or "movie") not in ("movie", "tv")):
+        return False
+    fp = job.get("fingerprint") or ""
+    family = job.get("disc_family")
+    have = _made(fp)
+    if BACKUP in have and MKV not in have:
+        return False                 # the backup was made before; this was the missing half
+    d = next((x for x in P.optical_drives() if x.get("present")), None)
+    ok, why = BK.can_backup(family) if d else (False, "the disc was taken out")
+    if not ok:
+        row = db.get_job(job["id"]) or {}
+        db.update_job(job["id"], warning=" ".join(x for x in (
+            row.get("warning"), "The whole disc wasn't backed up as well, because %s. Put "
+            "it back in and Riparr makes just the backup." % why) if x))
+        log.warning("Job %d: no backup beside it: %s", job["id"], why)
+        return False
+    row = db.get_job(job["id"]) or job
+    bid = db.create_job(
+        title=_disc_title(row), disc_label=row.get("disc_label"), kind="movie",
+        fingerprint=fp, state="queued", phase="Waiting to start", output=BACKUP,
+        beside=job["id"], disc_family=family, confirmed=1,
+        manual=row.get("manual") or 0, disc_bytes=row.get("disc_bytes") or 0,
+        bytes_total=row.get("disc_bytes") or 0)
+    power.commit_child(job["id"], bid)
+    log.info("Job %d: keeping the disc in for its backup, job %d.", job["id"], bid)
+    _wake.set()
+    return True
+
+
+def _give_back(job, s):
+    """The disc has been read: eject it, unless its backup comes next. True if it stays."""
+    if job.get("_ejected"):
+        return False
+    job["_ejected"] = True               # settled, once: a second call must do nothing
+    if _chain_backup(job, s):
+        return True
+    LED.announce("done")
+    P.eject()
+    return False
 
 
 # ─────────────────────────── "you already have this" ───────────────────────────
@@ -435,6 +576,11 @@ def _refuse_duplicate(known, drive, label, abandon=None):
     # seconds and the browser should already be on its way to the Discs page, pointing
     # at this film, by the time the tray opens.
     note_duplicate(known.get("fingerprint") or "", title, label, known.get("ripped_at"))
+    msg = "You've already ripped %s." % title
+    if abandon:
+        abandon(msg)
+    if signalling(drive.get("device")):
+        return msg                   # asked twice; the disc is already on its way out
     notify.send("duplicate", title=title,
                 body="Already ripped on %s. Ejected without re-reading it." % when)
     LED.announce("duplicate")
@@ -447,13 +593,107 @@ def _refuse_duplicate(known, drive, label, abandon=None):
     # tray opens. The tray movement still works, and the eject below is a signal too.
     if drive.get("media_kind") == "cd" and drive.get("cd_kind") not in (None, "data"):
         mode = {"flash": "off", "both": "tray"}.get(mode, mode)
-    r = P.duplicate_signal(drive.get("device") or "/dev/sr0", mode=mode)
-    log.info("Duplicate signal: %s", r.get("message"))
-    P.eject()
-    msg = "You've already ripped %s." % title
-    if abandon:
-        abandon(msg)
+    _signal_and_eject(drive, mode)
     return msg
+
+
+# ─────────────────────────── signalling, off to one side ───────────────────────────
+#
+# The blink and the eject used to happen inside the request that asked for the rip. A
+# drive that fails reads slowly turned that into a page that said nothing for over four
+# minutes, and a read stuck in the kernel cannot be interrupted from out here. So each
+# drive gets one thread for it, the answer goes out first, and a rip that starts in the
+# meantime calls the signal off.
+
+class _Signal:
+    def __init__(self):
+        self.lock = threading.Lock()     # held while the tray is moving
+        self.off = threading.Event()
+        self.out = False                 # the tray is open, with the disc on it
+
+    def move(self, fn, *a, **k):
+        """Move the tray, unless the signal has been called off. None if it has."""
+        with self.lock:
+            if self.off.is_set():
+                return None
+            self.out = fn is P.eject
+            return fn(*a, **k)
+
+
+_signals = {}                        # device -> _Signal
+_signals_lock = threading.Lock()
+
+
+def signalling(device=None):
+    """Whether this drive (or any) is busy saying "you already have this one"."""
+    with _signals_lock:
+        return device in _signals if device else bool(_signals)
+
+
+def _signal_and_eject(drive, mode):
+    device = drive.get("device") or "/dev/sr0"
+    with _signals_lock:
+        if device in _signals:
+            return
+        sig = _signals[device] = _Signal()
+
+    def run():
+        t0 = time.monotonic()
+        try:
+            r = P.duplicate_signal(device, mode=mode, stopped=sig.off.is_set,
+                                   move=sig.move)
+            log.info("Duplicate signal: %s", r.get("message"))
+            if _swapped(drive, sig):
+                log.info("Not ejecting %s: that disc has already been taken out.", device)
+                return
+            r = sig.move(P.eject, device)
+            if r is None:
+                log.info("Not ejecting %s: a rip of the disc has started.", device)
+                return
+            log.info("Ejected the duplicate from %s after %.0f s: %s", device,
+                     time.monotonic() - t0, r.get("message"))
+        except Exception as e:
+            log.error("Signalling a duplicate on %s failed: %s", device, e)
+        finally:
+            with _signals_lock:
+                if _signals.get(device) is sig:
+                    del _signals[device]
+
+    threading.Thread(target=run, name="riparr-signal", daemon=True).start()
+
+
+def _swapped(drive, sig):
+    """Whether the refused disc has gone from the drive by itself.
+
+    A signal can outlast somebody's patience: they press the drive's own button and put
+    the next disc in, and that one must not be ejected for its predecessor. Only a clear
+    answer counts. A drive that says nothing useful gets the eject, which is the
+    direction that hands a disc back.
+    """
+    for _ in range(20):
+        now = next((x for x in P.optical_drives()
+                    if x.get("device") == drive.get("device")), None) or {}
+        if now.get("tray") != "busy" or sig.off.wait(1):
+            break
+    if now.get("tray") == "open":
+        return True
+    return bool(now.get("present")) and any(
+        now.get(k) and drive.get(k) and now[k] != drive[k] for k in ("label", "size_bytes"))
+
+
+def hold_disc(device="/dev/sr0"):
+    """Call off a signal so a rip can have the disc. False if the tray is already out.
+
+    Taking the lock waits for a tray that is moving, and afterwards none will. A read
+    that is stuck in the kernel is left behind to finish by itself.
+    """
+    with _signals_lock:
+        sig = _signals.pop(device, None)
+    if not sig:
+        return True
+    with sig.lock:
+        sig.off.set()
+        return not sig.out
 
 
 def cancel(job_id):
@@ -466,15 +706,19 @@ def cancel(job_id):
     if ev:
         ev.set()
     _share_away.pop(job_id, None)
+    _dropped.pop(job_id, None)
     db.update_job(job_id, state="cancelled", phase=None,
                   finished_at=int(time.time()), error="Cancelled")
-    _cleanup_staging(job)
+    if not ev or _cancel.get(job_id) is not ev:
+        # A worker that has the job clears up after itself, once its tool has stopped
+        # writing. Doing it here as well pulled the folder out from under it.
+        _cleanup_staging(job)
     return True, "Cancelled."
 
 
 def answer(job_id, title_index=None, name=None, skip=False, season=None,
            first_episode=None, series_id=None, include=None, episode_titles=None,
-           order=None, extras=None):
+           order=None, extras=None, as_film=False, specials=None):
     """Resolve a `needs_input` job -- the other half of `on_unknown_disc: ask`.
 
     The answer is written to the disc record as well as the job, because the whole
@@ -499,6 +743,9 @@ def answer(job_id, title_index=None, name=None, skip=False, season=None,
         P.eject()
         return True, "Skipped, and the disc has been ejected."
 
+    if as_film:
+        return _answer_as_film(job, title_index, name)
+
     fields = {"state": "queued", "question": None, "phase": "Waiting to start",
               "confirmed": 1}
     if name:
@@ -512,7 +759,7 @@ def answer(job_id, title_index=None, name=None, skip=False, season=None,
         proposed = plan.get("series") or ""
         plan, message = _apply_season_answer(job, plan, season, first_episode,
                                              series_id, include, episode_titles, order,
-                                             extras)
+                                             extras, specials)
         if message:
             return False, message
         # The page always sends the folder-name box. Edited, it is the folder; unedited
@@ -537,8 +784,11 @@ def answer(job_id, title_index=None, name=None, skip=False, season=None,
             if job.get("fingerprint"):
                 db.record_disc(job["fingerprint"],
                                **{k: v for k, v in remember.items() if v is not None})
-            if name:
-                db.update_job(job_id, title=name)
+            # The columns too, not only the plan: the next disc's numbering and its show
+            # are both read from these, and they still held what was proposed. The page
+            # always sends the folder box, so `name` alone would put the old show back.
+            db.update_job(job_id, title=plan.get("series") or name or job.get("title"),
+                          series_id=plan.get("series_id"), season=plan.get("season"))
             _release_held(job_id, plan)
             return True, "Thanks — filing them in your library."
 
@@ -555,7 +805,7 @@ def answer(job_id, title_index=None, name=None, skip=False, season=None,
 
 
 def _apply_season_answer(job, plan, season, first_episode, series_id, include,
-                         episode_titles, order, extras=None):
+                         episode_titles, order, extras=None, specials=None):
     """Fold a human's corrections into a stored season plan. Returns (plan, error).
 
     Renumbering happens *after* reordering and after the inclusion list is applied, so
@@ -599,9 +849,15 @@ def _apply_season_answer(job, plan, season, first_episode, series_id, include,
     if episode_titles:
         for k, v in episode_titles.items():
             row = by_index.get(int(k))
-            if row is not None:
+            # The page sends every name on screen. Only one that differs from the plan's
+            # is a correction; the rest are the old names, and renumbering replaces them.
+            if row is not None and (v or "").strip() != (row.get("episode_title") or ""):
                 row["episode_title"] = (v or "").strip()
                 typed.add(int(k))
+
+    # Set to a real season, a "bonus disc" was a misreading: its rows are episodes now.
+    if season is not None and int(season) != 0:
+        plan["bonus"] = False
 
     if series_id is not None and int(series_id) != (plan.get("series_id") or -1):
         # A different series means different episode names. Re-fetch rather than keeping
@@ -612,9 +868,12 @@ def _apply_season_answer(job, plan, season, first_episode, series_id, include,
         if chosen:
             plan["series"] = chosen.get("name") or plan.get("series")
             plan["series_year"] = chosen.get("year")
-        typed = set()
-        for r in rows:
-            r["episode_title"] = ""
+        # A name typed by hand stays: the page sends only the names somebody edited,
+        # and it renames the rest from the new show's guide as soon as it is picked.
+        if not plan.get("bonus"):
+            for r in rows:
+                if int(r["title_index"]) not in typed:
+                    r["episode_title"] = ""
 
     if season is not None:
         plan["season"] = int(season)
@@ -624,10 +883,6 @@ def _apply_season_answer(job, plan, season, first_episode, series_id, include,
     # by the numbers just assigned. That is what makes "the disc doesn't start where
     # the guide does" a one-control fix: shift the start, and every episode picks up
     # the name that belongs to its new number.
-    start = int(first_episode) if first_episode is not None else None
-    if start is None:
-        kept = [r for r in rows if r.get("include", True)]
-        start = db.row_span(kept[0])[0] if kept else 1
     for r in rows:
         if not r.get("include", True):
             r["state"] = "skipped"
@@ -637,20 +892,72 @@ def _apply_season_answer(job, plan, season, first_episode, series_id, include,
                                                  and os.path.exists(r["path"])):
             r["state"] = "pending"
     plan["episodes"] = rows
-    episode_list = (tv.episodes(plan["series_id"])
-                    if plan.get("series_id") and plan.get("season") is not None else [])
+    episode_list, numbering = (_guide(plan["series_id"], db.get("tmdb_api_key"))
+                               if plan.get("series_id") and plan.get("season") is not None
+                               else ([], ""))
+    if specials:
+        rows = _rows_to_specials(plan, rows, specials, episode_list, typed)
+        plan["episodes"] = rows
+    start = int(first_episode) if first_episode is not None else None
+    if start is None:
+        kept = [r for r in rows if r.get("include", True)]
+        start = db.row_span(kept[0])[0] if kept else 1
+    if numbering:
+        plan["numbering"] = numbering
+    plan["guide_names"] = tv.guide_names(episode_list, plan.get("season"))
     dvd_map = plan.get("dvd_map") or {}
     if series_id is not None or season is not None:
         # A different show or season is a different DVD order, or none.
         dvd = tv.dvd_order(plan["series_id"]) if episode_list else None
         dvd_map = tv.dvd_map_for(dvd, plan.get("season"))
     # Typed names stay; with no metadata at all, so do the ones already there.
-    keep_names = typed if episode_list or dvd_map else {int(r["title_index"])
-                                                         for r in rows}
+    # A bonus disc's numbers aren't the guide's, so its names must not come from there.
+    keep_names = typed if (episode_list or dvd_map) and not plan.get("bonus") else {
+        int(r["title_index"]) for r in rows}
     used = tv.number_rows(rows, plan.get("season"), start, episode_list, dvd_map,
-                          typed=keep_names)
+                          typed=keep_names, fit_runtimes=numbering == "tmdb")
     plan["dvd_map"] = {str(k): v for k, v in dvd_map.items()} if used else {}
     return plan, None
+
+
+def _rows_to_specials(plan, rows, specials, episode_list, typed):
+    """Move the episode rows somebody marked as specials ({title index: S00 number})
+    out of the numbering and into the extras, as Season 00 episodes. Returns the rows
+    that are still episodes.
+
+    The case is a pilot or an unaired episode at the front of a season disc: counted as
+    an episode, it pushes every number after it one along, and the next disc with them.
+    Extras are what every piece of numbering already steps around, and an extra with a
+    `special` is filed as that S00 episode, so that is where the row goes. A name typed
+    on the row stays; otherwise the guide's name for that special, if it has one.
+    """
+    marked = {}
+    for k, v in specials.items():
+        try:
+            if int(v) >= 1:
+                marked[int(k)] = int(v)
+        except (TypeError, ValueError):
+            continue
+    guide = {int(e["number"]): e for e in episode_list or []
+             if e.get("season") == 0}
+    keep = []
+    for r in rows:
+        ti = int(r["title_index"])
+        if ti not in marked:
+            keep.append(r)
+            continue
+        n = marked[ti]
+        name = (r.get("episode_title") if ti in typed else "") \
+            or (guide.get(n) or {}).get("name") or "Special %d" % n
+        state = r.get("state") if r.get("state") in ("ripped", "done") else "pending"
+        x = {"title_index": ti, "seconds": r.get("seconds"), "bytes": r.get("bytes") or 0,
+             "extra": True, "include": True, "name": name, "state": state,
+             "special": {"season": 0, "episode": n}}
+        if r.get("path"):
+            x["path"] = r["path"]
+        plan["extras"] = [e for e in plan.get("extras") or []
+                          if int(e["title_index"]) != ti] + [x]
+    return keep
 
 
 # ────────────────────────── what this drive can do with this disc ──────────────────────────
@@ -752,7 +1059,7 @@ def _makemkvcon():
     return binary if os.path.exists(binary) else None
 
 
-def fingerprint(drive, on_progress=None):
+def fingerprint(drive, on_progress=None, cancelled=None):
     """A stable identity for a disc, without reading the whole thing.
 
     The volume label alone is not enough: DVDs ship labels like `LOGICAL_VOLUME_ID`
@@ -766,7 +1073,10 @@ def fingerprint(drive, on_progress=None):
     # scan timed out was ripped twice in one night -- the duplicate check had two
     # fingerprints to compare and no reason to think they were one disc.
     try:
-        titles = list(read_titles(drive.get("device"), drive, on_progress=on_progress))
+        titles = list(read_titles(drive.get("device"), drive, on_progress=on_progress,
+                                  cancelled=cancelled))
+    except Cancelled:
+        raise
     except Exception as e:
         log.warning("Title scan failed: %s", e)
         raise UnreadableDisc(_UNREADABLE_TITLES)
@@ -930,7 +1240,90 @@ def _mt(index, seconds, gb, name="", source="", segments="", chapters=1):
             "segments": segments, "chapters": chapters}
 
 
-def read_titles(device, disc=None, on_progress=None):
+class _Silent(Exception):
+    """A tool said and wrote nothing for too long, or ran past its deadline."""
+
+
+class _ToolOutput:
+    """A tool's output, line by line, without ever being stuck waiting for it.
+
+    `for line in proc.stdout` blocks until the tool speaks, and a cancel or a time limit
+    looked at inside that loop is only seen when it does. A makemkvcon that has gone
+    quiet on a bad disc or a wedged USB bridge therefore held its thread for good, and
+    with it every later disc. Here the blocking read has a thread of its own, and this
+    side looks up once a second whatever happens.
+
+    `cancelled()` is asked about once a second. `deadline` is seconds for the whole run.
+    `stall` is seconds without a line of output and without `grown()` -- the size of what
+    is being written -- changing.
+
+    Leaving the `with` ends the tool, and gives up on one that will not die: a process
+    stuck in the kernel is left behind rather than waited for.
+    """
+
+    def __init__(self, cmd, cancelled=None, deadline=None, stall=None, grown=None):
+        self.cancelled, self.deadline = cancelled, deadline
+        self.stall, self.grown = stall, grown
+        self.proc = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
+                                     text=True, errors="replace", bufsize=1)
+        self._lines = queue.SimpleQueue()
+        threading.Thread(target=self._read, name="riparr-tool-read", daemon=True).start()
+
+    def _read(self):
+        out = self.proc.stdout
+        try:
+            for line in out or ():
+                self._lines.put(line)
+        except (OSError, ValueError):
+            pass
+        finally:
+            self._lines.put(None)
+            if out:
+                out.close()
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, *_exc):
+        if not P.stop_process(self.proc):
+            log.error("%s (pid %d) would not stop; leaving it behind.",
+                      os.path.basename(self.proc.args[0]), self.proc.pid)
+
+    def __iter__(self):
+        started = looked = heard = time.monotonic()
+        size = self.grown() if self.grown else None
+        while True:
+            try:
+                line = self._lines.get(timeout=1)
+            except queue.Empty:
+                line = ""
+            now = time.monotonic()
+            if now - looked >= 1:
+                looked = now
+                if self.cancelled and self.cancelled():
+                    raise Cancelled()
+            if self.deadline and now - started > self.deadline:
+                raise _Silent("no result after %d minutes" % (self.deadline // 60))
+            if line is None:
+                return
+            if line:
+                heard = now
+                yield line
+            elif self.stall and now - heard > self.stall:
+                grown = self.grown() if self.grown else None
+                if grown == size:
+                    raise _Silent("nothing for %d minutes" % (self.stall // 60))
+                size, heard = grown, now
+
+    def wait(self):
+        """Its exit status, once the output has ended. None if it would not exit."""
+        try:
+            return self.proc.wait(timeout=60)
+        except subprocess.TimeoutExpired:
+            return None
+
+
+def read_titles(device, disc=None, on_progress=None, cancelled=None):
     """Every title on the disc, with its runtime and size.
 
     Codes are MakeMKV's own AP_ItemAttributeId: 2 name, 8 chapter count, 9 duration,
@@ -946,6 +1339,9 @@ def read_titles(device, disc=None, on_progress=None):
     ordered list of its episodes, which is the one authoritative answer on the disc.
     See `tv.py`, which does the reasoning; this only has to carry the numbers out.
     """
+    # Cleared first, so no early return below leaves the last disc's messages to be
+    # read as this one's -- an old "key expired" would refuse a perfectly good scan.
+    _last_scan["messages"] = []
     if P.MOCK:
         return _mock_titles()
     key = _titles_key(disc)
@@ -965,18 +1361,13 @@ def read_titles(device, disc=None, on_progress=None):
     # Streamed rather than captured whole, so the scan can say how far along it is.
     # makemkvcon emits PRGV throughout `info`; it was being thrown away, which is why
     # reading an encrypted disc looked like nine minutes of nothing happening.
-    proc = subprocess.Popen(
-        [binary, "-r", "--cache=1", "info", _disc_arg(device)],
-        stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, bufsize=1)
     out_lines = []
     found = [0]
-    deadline = time.time() + TITLES_TIMEOUT
-    try:
-        for raw in proc.stdout:
+    with _ToolOutput([binary, "-r", "--cache=1", "--minlength=%d" % scan_minlength(),
+                      "info", _disc_arg(device)],
+                     cancelled=cancelled, deadline=TITLES_TIMEOUT) as tool:
+        for raw in tool:
             out_lines.append(raw)
-            if time.time() > deadline:
-                proc.kill()
-                raise subprocess.TimeoutExpired(binary, TITLES_TIMEOUT)
             if on_progress:
                 # `makemkvcon info` emits no PRGV at all -- a full scan of a real disc
                 # is 172 MSG lines and 16 DRV lines and nothing else, so there is no
@@ -993,17 +1384,123 @@ def read_titles(device, disc=None, on_progress=None):
                     # exactly one of them, the longest, becomes the film.
                     on_progress(None, "Reading the disc \u2014 %d track%s catalogued"
                                 % (found[0], "" if found[0] == 1 else "s"))
-    finally:
-        try:
-            proc.stdout.close()
-        except Exception:
-            pass
-        proc.wait()
+        tool.wait()
 
     out = parse_info("".join(out_lines))
     if key and out:
         _titles_cache.update(key=key, titles=out, at=time.time())
+    _last_scan["messages"] = [] if out else scan_messages("".join(out_lines))
+    if not out and _last_scan["messages"]:
+        # The empty answer is about to be read as "this is not a video disc". Keep what
+        # MakeMKV actually said, so a refusal can be told apart from a disc of files --
+        # and so the log has it, which it never used to.
+        log.warning("MakeMKV found no titles on %s. It said: %s", device,
+                    " | ".join(_last_scan["messages"][-8:]))
     return out
+
+
+_last_scan = {"messages": []}
+
+
+def scan_messages(text):
+    """MakeMKV's own MSG lines from a scan, as "code: text"."""
+    out = []
+    for line in (text or "").splitlines():
+        m = MSG.match(line.strip())
+        if m:
+            out.append("%s: %s" % (m.group(1), m.group(2)))
+    return out
+
+
+# MakeMKV refusing to work at all looks, from `info`, exactly like a disc with no
+# titles: no TINFO lines, exit code and all. Read as a data disc, an encrypted DVD is
+# then copied sector by sector, the encrypted half reads as errors, and what lands in
+# the library is a 7 GB ISO that is mostly zeros. 5021 is "this version is too old /
+# enter a registration key", which is what an expired beta key produces; the text
+# match catches the wording of the others without depending on their numbers.
+_REFUSAL_CODES = {"5021", "5095"}
+_REFUSAL_TEXT = re.compile(r"too old|key (?:has )?expired|evaluation period (?:has )?"
+                           r"expired|enter a registration key|key (?:is )?(?:not valid|"
+                           r"invalid)", re.I)
+
+
+def scan_refusal(messages=None):
+    """The message in which MakeMKV refused to read, or None."""
+    for m in (_last_scan["messages"] if messages is None else messages):
+        code, _, text = m.partition(": ")
+        if code in _REFUSAL_CODES or _REFUSAL_TEXT.search(text):
+            return text or m
+    return None
+
+
+VIDEO_FOLDERS = {"VIDEO_TS": "DVD", "BDMV": "Blu-ray", "HVDVD_TS": "HD DVD"}
+
+
+def video_folders(device):
+    """The video folders at the root of the disc's file system, e.g. ["VIDEO_TS"].
+
+    Read with bsdtar straight off the block device, as music.data_audio_files does --
+    no mount, no root. The file system on a retail DVD is not encrypted, only the video
+    in it, so this answers even when MakeMKV cannot.
+    """
+    binary = shutil.which("bsdtar")
+    if not binary or P.MOCK:
+        return []
+    try:
+        p = subprocess.run([binary, "-tf", device or "/dev/sr0"], capture_output=True,
+                           text=True, timeout=120, errors="replace")
+    except Exception:
+        return []
+    return no_titles_folders(p.stdout)
+
+
+def no_titles_folders(listing):
+    """The video folders in a disc listing that have something in them.
+
+    An empty VIDEO_TS is not a video disc: some burning software puts one on every
+    data DVD it writes, and that disc must still be saved as an image.
+    """
+    tops = set()
+    for line in (listing or "").splitlines():
+        parts = [p for p in line.strip().lstrip("./").split("/") if p]
+        if len(parts) >= 2:
+            tops.add(parts[0].upper())
+    return sorted(f for f in VIDEO_FOLDERS if f in tops)
+
+
+def guard_no_titles(device):
+    """Before an empty scan becomes a data disc: stop if it is really a video disc.
+
+    Raises RipFailed when MakeMKV refused to read, or when the disc has a VIDEO_TS or
+    BDMV folder that MakeMKV could not read titles from. Returns quietly otherwise.
+    """
+    refusal = scan_refusal()
+    if refusal:
+        renewed = _try_key_renewal()
+        raise RipFailed(
+            "MakeMKV wouldn't read this disc (it said: “%s”). That usually "
+            "means its key has run out. %s" % (refusal.rstrip("."), renewed))
+    found = video_folders(device)
+    if found:
+        what = VIDEO_FOLDERS[found[0]]
+        raise RipFailed(
+            "This is a %s, but MakeMKV couldn't read any titles on it, so Riparr "
+            "stopped instead of saving it as a disc image. Check System → MakeMKV, "
+            "clean the disc and put it back in." % what)
+
+
+def _try_key_renewal():
+    """Ask for the current beta key, which renews it when it can. Says what happened."""
+    before = (db.get("makemkv_key_renewal") or {}).get("at")
+    try:
+        from . import makemkv as MK
+        MK.beta_key(force=True)
+    except Exception as e:
+        log.info("Key lookup after a refused scan failed: %s", e)
+    after = (db.get("makemkv_key_renewal") or {}).get("at")
+    if after and after != before:
+        return "Riparr has just renewed the free beta key: put the disc back in."
+    return ("Check System → MakeMKV for the key, then put the disc back in.")
 
 
 def parse_info(text):
@@ -1048,8 +1545,10 @@ def parse_info(text):
             t["chapters"] = int(value or 0)
     # The disc's own name, carried on every title so it survives the scan cache and
     # the job's stored title list without a column of its own.
+    found = TR.parse(text)
     for t in titles.values():
         t["disc_name"] = disc_name
+        t["tracks"] = found.get(t["index"]) or {}
     return [titles[k] for k in sorted(titles)]
 
 
@@ -1086,6 +1585,22 @@ def pretty_label(label):
     if not s:
         return ""
     return s.title() if s.isupper() or s.islower() else s
+
+
+def _film_name(disc_name, label):
+    """The best name the disc itself gives for a film: MakeMKV's disc name, else the label.
+
+    A Blu-ray's volume label is often a short code ("EXFLM_NA") while its disc name
+    (CINFO 2, from the disc's own metadata) is the full title. The disc name is used
+    only when it says something the label doesn't: an empty, generic or same-as-label
+    disc name falls back to the label, tidied as before.
+    """
+    def key(x):
+        return re.sub(r"[\W_]+", "", x or "").lower()
+    name = pretty_label(disc_name)
+    if name and key(disc_name) != key(label):
+        return name
+    return pretty_label(label)
 
 
 # Two titles this close in runtime are the same film, not two different ones. Six
@@ -1399,6 +1914,69 @@ def use_direct(s=None, kind="movie"):
     return P.library_mounted(share)
 
 
+def _under(path, folder):
+    return bool(path) and (path + os.sep).startswith(folder.rstrip(os.sep) + os.sep)
+
+
+def _in_library(path, kind):
+    """Was this written straight to the library its kind goes to?
+
+    Asked of the path, not of the setting or of whether the share is mounted: both can
+    change while a disc is being read, and neither moves a file that already exists.
+    """
+    return _under(path, _library_root(kind))
+
+
+def _mount_away(path):
+    """Is `path` on a library share that is not mounted at the moment?
+
+    Then "the file isn't there" says nothing about the file. A finished rip used to be
+    failed, and later swept away, for a NAS that was slower to start than the box.
+    """
+    if not path or os.path.exists(path):
+        return False
+    for kind in db.KINDS:
+        share, _ = db.destination(kind)
+        if (share and _under(path, P.library_mount(share))
+                and not P.library_mounted(share)):
+            return True
+    return False
+
+
+def _whole(job):
+    """Does `local_path` name a finished rip, rather than somewhere one was going?
+
+    A film, an ISO and a backup record it once the reading is over. A season and a music
+    CD record it when reading starts, so they say separately what they have: a season in
+    its rows, an album in its plan.
+    """
+    if not job.get("local_path"):
+        return False
+    if job.get("output") in (MU.MUSIC, MU.FILES):
+        plan = db.album_plan(job) or {}
+        states = [x.get("state") for x in plan.get("tracks") or []]
+        return bool(plan.get("read") or plan.get("sent")
+                    or ("ripped" in states and all(states)))   # from before "read"
+    if job.get("kind") == "tv" and season_rows(db.episode_plan(job)):
+        return any(x.get("state") == "ripped" and x.get("path")
+                   for x in season_rows(db.episode_plan(job)))
+    return True
+
+
+def _drop_partial(job_id):
+    """Clear what a failed rip left behind, unless it is a rip that Retry can still send.
+
+    A full-disc backup that dies at 30 GB leaves 30 GB on the card, and two of those are
+    every later disc refused for want of room.
+    """
+    row = db.get_job(job_id)
+    if not row or _whole(row) or _mount_away(row.get("local_path")):
+        return
+    _cleanup_staging(row)
+    if row.get("local_path"):
+        db.update_job(job_id, local_path=None)
+
+
 def _library_root(kind="movie"):
     """Where finished files of this kind live, as a local path through the mount.
 
@@ -1456,8 +2034,10 @@ def _cleanup_staging(job):
 # Characters SMB and NTFS refuse outright. A film called "Mission: Impossible" is not
 # an edge case, and a rip that succeeds for forty minutes and then cannot be written
 # because of a colon is the worst possible place to discover that.
-_ILLEGAL = re.compile(r'[<>"|?*\x00-\x1f]')
-_SEPARATORS = re.compile(r'[/\\:]')
+_ILLEGAL = re.compile(r'[<>"|?*\x00-\x1f\x7f]')
+# `;` is legal on a share and not in an smbclient command, where it ends one and starts
+# the next -- see shares._q.
+_SEPARATORS = re.compile(r'[/\\:;]')
 
 
 def sanitise(name):
@@ -1556,6 +2136,16 @@ def _split_year(name):
 
 # ── stage 1a: is this a season disc, and which title is which episode ──
 
+def _guide(series_id, tmdb_key):
+    """The episode list to number from, and which guide it came from: ([...], "tmdb" or
+    "tvmaze"). TMDB when there is a key and it answers; "" when nothing answered."""
+    listed = tv.tmdb_episodes(series_id, tmdb_key) if tmdb_key else []
+    if listed:
+        return listed, "tmdb"
+    listed = tv.episodes(series_id)
+    return listed, "tvmaze" if listed else ""
+
+
 def _identify_season(job, s, d, titles, remembered):
     """Read the disc as a television season. Returns (handled, job_or_None).
 
@@ -1587,6 +2177,9 @@ def _identify_season(job, s, d, titles, remembered):
 
     found = tv.analyse(titles, s["min_title_seconds"])
     if not found:
+        handled = _identify_bonus_disc(job, s, d, titles, remembered)
+        if handled is not None:
+            return handled
         # Not a season -- but a disc holding one welded four-hour title is worth a word,
         # because the rip will succeed and produce something the user has to cut up.
         if tv.looks_like_blob(titles, s["min_title_seconds"]):
@@ -1602,22 +2195,47 @@ def _identify_season(job, s, d, titles, remembered):
     named_season, named_disc = tv.season_from_label(disc_name)
     season = season if season is not None else named_season
     disc_no = disc_no if disc_no is not None else named_disc
-    if remembered.get("season") is not None:
+    # A remembered season is a correction only once the disc was filed with it. The rip
+    # itself records the season it proposed, before anyone has answered, so a disc that
+    # was misread and then skipped remembered the misreading: a season disc sent to the
+    # Season 0 safety net once came back as Season 0 every time after, over a label that
+    # said Season 3. An answer always ends in a filing, which is what sets `ripped_at`.
+    if remembered.get("season") is not None and (
+            season is None or remembered.get("ripped_at")):
         season = remembered["season"]
+
+    # Another disc of this box set, already filed, has settled what this show is. The
+    # guide promises "correct the first disc of a season and the rest follow", and the
+    # memory above is per disc, so without this every disc of a set whose label TVmaze
+    # can't read asked the same question again. Set by label, never over this disc's own
+    # memory. A label's season still wins, so S2D1 carries the show and not the season.
+    # Looked up even when this disc has a memory: a memory can be an answer to a job
+    # that was then skipped, and a filed neighbour is better evidence of where it starts.
+    neighbour = db.filed_set_disc(tv.set_key, tv.set_key(label) or tv.set_key(disc_name),
+                                  job.get("fingerprint"))
+    sibling = None
+    if not remembered.get("series_id") and not remembered.get("series_name"):
+        sibling = neighbour
+    if sibling and season is None:
+        season = sibling.get("season")
 
     # The disc's own name first, when it gives one: it is what the studio wrote, where
     # the label is what fitted in 32 characters.
-    series_name = (remembered.get("series_name") or tv.series_name_from_label(disc_name)
+    series_name = ((sibling or {}).get("title") or remembered.get("series_name")
+                   or tv.series_name_from_label(disc_name)
                    or tv.series_name_from_label(label) or pretty_label(label) or "")
 
-    series, episode_list, options = None, [], []
+    series, episode_list, options, numbering = None, [], [], ""
     facts, switched, wd_named = None, None, None
     if s.get("tv_metadata", True) and series_name:
         options = tv.search_series(series_name)
-        if remembered.get("series_id"):
-            series = (next((c for c in options
-                            if c["id"] == remembered["series_id"]), None)
-                      or {"id": remembered["series_id"], "name": series_name})
+        known_id = remembered.get("series_id") or (sibling or {}).get("series_id")
+        if known_id:
+            series = (next((c for c in options if c["id"] == known_id), None)
+                      or {"id": known_id, "name": series_name})
+            # A name typed over the match is the folder the earlier disc went in.
+            if sibling:
+                series = dict(series, name=series_name)
         elif options:
             # The second witness, asked about TVmaze's own candidates: one query, and
             # None (not {}) when Wikidata could not be reached.
@@ -1631,7 +2249,7 @@ def _identify_season(job, s, d, titles, remembered):
             if series is not first:
                 switched = first
         if series:
-            episode_list = tv.episodes(series["id"])
+            episode_list, numbering = _guide(series["id"], s.get("tmdb_api_key"))
 
     # A series with exactly one season needs no label to tell us which season it is.
     # Cheap, correct, and it rescues every single-season box set whose disc is labelled
@@ -1640,27 +2258,46 @@ def _identify_season(job, s, d, titles, remembered):
         seasons = {e["season"] for e in episode_list if not e["special"]}
         if len(seasons) == 1:
             season = seasons.pop()
+    # A label's number that the guide has no season for isn't a season: box sets call
+    # their discs "Volume 3" whatever they hold. Unknown, so the plan stops and asks,
+    # rather than filing nameless episodes into a season that doesn't exist.
+    not_a_season = None
+    guide_seasons = {e["season"] for e in episode_list or [] if not e["special"]}
+    if (season is not None and guide_seasons and season not in guide_seasons
+            and remembered.get("season") is None):
+        not_a_season, season = season, None
 
-    first = remembered.get("first_episode")
+    remembered_first = remembered.get("first_episode")
+    first = remembered_first
     continued = False
     guessed = False
-    if first is None:
-        # How many numbers this disc uses, so a disc whose *successor* is already in
-        # the library can count back from it. A double-length title uses two.
-        count = sum(2 if t["index"] in (found.get("doubles") or []) else 1
-                    for t in found["episodes"])
-        first, sure = db.season_start(
-            (series or {}).get("id"), season,
-            series_name=(series or {}).get("name") or series_name,
-            disc=disc_no, count=count)
-        # "Continued" means a disc of this season is already in the library, which is
-        # what settles the broadcast-order question below -- not merely that the start
-        # is certain. Disc 1 is certain to start at E01 and is exactly the disc that
-        # must still ask it.
-        continued = sure and db.next_episode(
-            (series or {}).get("id"), season,
-            series_name=(series or {}).get("name") or series_name) is not None
+    moved_from = None
+    # How many numbers this disc uses, so a disc whose *successor* is already in
+    # the library can count back from it. A double-length title uses two.
+    count = sum(2 if t["index"] in (found.get("doubles") or []) else 1
+                for t in found["episodes"])
+    filed_first, sure = db.season_start(
+        (series or {}).get("id"), season,
+        series_name=(series or {}).get("name") or series_name,
+        disc=disc_no, count=count)
+    # "Continued" means a disc of this season is already in the library, which is
+    # what settles the broadcast-order question below -- not merely that the start
+    # is certain. Disc 1 is certain to start at E01 and is exactly the disc that
+    # must still ask it.
+    continued = bool(sure) and db.next_episode(
+        (series or {}).get("id"), season,
+        series_name=(series or {}).get("name") or series_name) is not None
+    if remembered_first is None:
+        first = filed_first
         guessed = first is not None and not sure
+    elif continued and neighbour and filed_first is not None \
+            and filed_first != remembered_first:
+        # The memory is older than the library. Discs answered with guessed starts and
+        # then skipped can remember E09 for disc 3 after disc 2 was filed as E04-E07.
+        # The filed disc wins, and says so.
+        moved_from, first = remembered_first, filed_first
+    else:
+        continued = continued and filed_first == remembered_first
     if first is None:
         first = 1
     # Whether anything about this season has been settled before. The first disc is the
@@ -1672,7 +2309,9 @@ def _identify_season(job, s, d, titles, remembered):
     # means the question could not be put, which leaves it open (see `unsettled`).
     dvd = tv.dvd_order(series["id"]) if series and episode_list else None
     plan = tv.build_plan(found, season=season, first_episode=first, series=series,
-                         episode_list=episode_list, dvd_map=tv.dvd_map_for(dvd, season))
+                         episode_list=episode_list, dvd_map=tv.dvd_map_for(dvd, season),
+                         fit_runtimes=numbering == "tmdb")
+    plan["numbering"] = numbering
     # With metadata off, or with no internet, there is no series record -- but there is
     # still a name, read off the volume label, and it is the one every downstream step
     # uses: the folder, the filename, and the key that lets the next disc of this season
@@ -1683,6 +2322,20 @@ def _identify_season(job, s, d, titles, remembered):
     # than from "the highest so far" -- see db.season_start.
     plan["disc"] = disc_no
     plan["warnings"] = tv.plan_warnings(plan, found, episode_list or None)
+    # A key means you asked for TMDB's numbers. TVmaze's may count this show differently,
+    # so filing them unseen could put every file a number away from what it really is.
+    tmdb_failed = numbering == "tvmaze" and bool(s.get("tmdb_api_key"))
+    if tmdb_failed:
+        plan["warnings"].insert(0, (
+            "TMDB couldn't be asked about this show, so these numbers are TVmaze's, which "
+            "may not match your media server. Check them before these are filed."))
+    if not_a_season is not None:
+        plan["warnings"].insert(0, (
+            "The label says %d, but the episode guide has no season %d of this show (it "
+            "lists %s), so the label's number is probably a volume, not a season. Pick "
+            "the season, or type what each episode is." % (
+                not_a_season, not_a_season,
+                ", ".join(str(n) for n in sorted(guide_seasons)))))
     if guessed:
         plan["warnings"].insert(0, (
             "This is disc %d, and the disc before it hasn't been ripped yet, so Riparr "
@@ -1722,6 +2375,13 @@ def _identify_season(job, s, d, titles, remembered):
                            "unknown" if not ids else "disputed")
         if witness["show"] == "disputed":
             doubted = True
+            # The dispute is only useful if its other side can be picked. TVmaze's own
+            # search can't always offer it: a short label can find another show entirely.
+            for tid in sorted(ids - {o["id"] for o in options})[:5]:
+                options.append(tv.show(tid) or {
+                    "id": tid, "year": None, "network": "", "score": 0, "runtime": 0,
+                    "name": next((w["label"] for w in wd_named
+                                  if tid in (w.get("tvmaze") or [])), "TVmaze %d" % tid)})
             plan["warnings"].insert(0, (
                 "TVmaze and Wikidata don't agree on which show this is: searching "
                 "Wikidata for \u201c%s\u201d finds %s, not TVmaze's %s. Check the show "
@@ -1736,7 +2396,9 @@ def _identify_season(job, s, d, titles, remembered):
             if titles is not None:
                 check = tv.cross_check(plan["episodes"], episode_list, titles)
                 witness.update(check)
-                if check["verdict"] == "shifted":
+                # Under TMDB numbering a shift is expected: guides split specials and
+                # two-parters differently, and TMDB was chosen as the one that counts.
+                if check["verdict"] == "shifted" and numbering != "tmdb":
                     doubted = True
                     plan["warnings"].insert(0, (
                         "TVmaze and Wikidata number this season differently -- Wikidata's "
@@ -1760,6 +2422,24 @@ def _identify_season(job, s, d, titles, remembered):
         log.info("Job %d: Wikidata unreachable; naming from TVmaze alone.", job["id"])
     plan["witness"] = witness
     plan["series_options"] = options
+    # You have already answered for this set, and the numbers follow on from a filed disc.
+    # Nothing is left to ask -- unless this disc has its own doubt about what a title is.
+    # A neighbour that had to be renumbered by hand says the set isn't in guide order,
+    # so counting on from it is a guess: hold this disc too.
+    carried = (bool(neighbour) and continued and not found.get("unsure_doubles")
+               and not found.get("odd_in_play_all")
+                   and not found.get("repeats")
+               and not _renumbered_by_hand(neighbour))
+    if moved_from is not None:
+        plan["warnings"].insert(0, (
+            "Riparr remembered E%02d as this disc's first episode, but %s is filed and "
+            "ends right before E%02d, so the numbering carries on from there."
+            % (moved_from, neighbour["disc_label"], first)))
+    if carried:
+        plan["warnings"].insert(0, (
+            "Show and numbering carried on from %s, which you already filed. The order "
+            "within this disc is still the disc's own, so check it if something looks off."
+            % neighbour["disc_label"]))
     # Offered, unticked. Most people want the episodes and nothing else; the ones who
     # want the featurettes want them filed where Plex and Jellyfin will show them.
     plan["extras"] = [{"title_index": t["index"], "seconds": t["seconds"],
@@ -1767,9 +2447,19 @@ def _identify_season(job, s, d, titles, remembered):
                        "name": ("Season %d Extra %d" % (season, n) if season is not None
                                 else "Extra %d" % n), "state": "pending"}
                       for n, t in enumerate(found["extras"], 1)]
-    if s.get("tv_extras") == "all":
-        for x in plan["extras"]:
+    odd = set(found.get("odd_in_play_all") or [])
+    specials = tv.specials_for(found, episode_list)
+    for x in plan["extras"]:
+        # Part of the play-all, so part of the season: ticked, so it isn't lost.
+        if s.get("tv_extras") == "all" or x["title_index"] in odd:
             x["include"] = True
+        sp = specials.get(x["title_index"])
+        if sp:
+            # Filed at the guide's special number, not in Featurettes. It stays an extra
+            # row so that renumbering the season, and the next disc's carry-over, never
+            # count it among the season's own episodes.
+            x["special"] = {"season": 0, "episode": int(sp["number"])}
+            x["name"] = sp.get("name") or x["name"]
     for row in plan["episodes"]:
         row["state"] = "pending"
         row["include"] = True
@@ -1813,7 +2503,8 @@ def _identify_season(job, s, d, titles, remembered):
     ask = (season is None
            or guessed
            or behaviour == "ask"
-           or (behaviour == "unsure"
+           or (behaviour == "unsure" and tmdb_failed)
+           or (behaviour == "unsure" and not carried
                and (found["confidence"] != "high" or unsettled or doubted or on_dvd)))
 
     db.update_job(job["id"], kind="tv", titles=titles, episode_plan=plan,
@@ -1832,6 +2523,7 @@ def _identify_season(job, s, d, titles, remembered):
         n = len(plan["episodes"])
         plan["hold"] = {
             "reason": ("season" if season is None else "guessed" if guessed
+                       else "numbering" if tmdb_failed
                        else "witness" if doubted else "dvd" if on_dvd else "order"),
             "question": (
                 "Ripped and ejected, but nothing on the disc says which season this "
@@ -1840,6 +2532,8 @@ def _identify_season(job, s, d, titles, remembered):
                 "Ripped and ejected. Riparr is waiting for disc %d to be ripped to know "
                 "where these episodes start — or check the numbering and it files them "
                 "now." % (disc_no - 1) if guessed else
+                "Ripped and ejected. TMDB couldn't be reached for the numbering — check "
+                "it and Riparr files them." if tmdb_failed else
                 "Ripped and ejected. TVmaze and Wikidata disagree about this disc — "
                 "check it and Riparr files it." if doubted else
                 "Ripped and ejected. Seasons on DVD are always checked by a person: a "
@@ -1869,6 +2563,251 @@ def _identify_season(job, s, d, titles, remembered):
                     body=question)
         return True, None
 
+    return True, _commit_season(job, s, d, titles, plan)
+
+
+def _answer_as_film(job, title_index, name):
+    """File a disc held as a season plan as a film instead: one title, by this name.
+
+    Not ripped yet, the job goes back to the rip worker with that title chosen, which
+    is what sends a disc down the film path. Ripped and held, the title's file is
+    already on the card or in the share's incoming folder, so it goes to the sender as
+    a film and the other titles are let go with the job folder.
+    """
+    plan = db.episode_plan(job)
+    option = plan.get("film_option") or {}
+    index = title_index if title_index is not None else option.get("title_index")
+    if index is None:
+        return False, "Pick the title that is the film."
+    index = int(index)
+    name = (name or "").strip() or option.get("name") or job.get("disc_label") or ""
+    if not name:
+        return False, "Give the film a name."
+    title_name, year = _split_year(name)
+    if job.get("fingerprint"):
+        db.record_disc(job["fingerprint"], kind="movie", title=name, title_index=index)
+    common = dict(kind="movie", title=title_name, year=year, chosen_title=index,
+                  output=MKV, episode_plan=None, season=None, series_id=None,
+                  question=None, confirmed=1, warning=None)
+    if not (plan.get("hold") and job.get("local_path")):
+        db.update_job(job["id"], state="queued", phase="Waiting to start", **common)
+        _wake.set()
+        return True, "Thanks — ripping it as a film."
+    row = next((r for r in season_rows(plan) + (plan.get("extras") or [])
+                if int(r.get("title_index", -1)) == index), None)
+    path = (row or {}).get("path")
+    if not path or not os.path.exists(path):
+        return False, ("That title wasn't ripped, so it can't be filed now. Skip the "
+                       "disc, press Forget on it, and put it back in.")
+    db.update_job(job["id"], state="transferring", phase="Waiting to send to your library",
+                  local_path=path, bytes_total=os.path.getsize(path), bytes_sent=0,
+                  stage_pct=0, **common)
+    log.info("Job %d: filed as a film by request, title %d", job["id"], index)
+    _send_wake.set()
+    return True, "Thanks — filing it as a film."
+
+
+def _renumbered_by_hand(job_row):
+    """Whether a filed season disc has an episode numbered off its disc position."""
+    try:
+        plan = json.loads(job_row.get("episode_plan") or "{}")
+    except (TypeError, ValueError):
+        return False
+    if plan.get("dvd_map"):
+        return False                      # a DVD order is the guide's, not a correction
+    return any(r.get("include", True) and r.get("position") is not None
+               and int(r.get("episode") or 0) != int(r["position"])
+               for r in plan.get("episodes") or [])
+
+
+def _film_option(rows, label):
+    """What "file it as a film" would file: the longest title, under the label's name."""
+    if not rows:
+        return None
+    longest = max(rows, key=lambda t: t["seconds"])
+    return {"title_index": longest["index"],
+            "name": pretty_label(label) or label or "Unknown"}
+
+
+def _identify_bonus_disc(job, s, d, titles, remembered):
+    """File a box set's bonus disc under its show as specials. None if it isn't one.
+
+    Asked only of a disc `tv.analyse` turned down, and it needs a filed disc of the same
+    set: without that, an uneven title list is just what a film with extras looks like.
+    Always held for a person, because a disc with one episode on it can land here too.
+    An answer already given for this disc stands, so a re-rip replaces its own files.
+    """
+    label = d.get("label") or job.get("disc_label") or ""
+    disc_name = next((t.get("disc_name") for t in titles if t.get("disc_name")), "")
+    sibling = db.filed_set_disc(tv.set_key, tv.set_key(label) or tv.set_key(disc_name),
+                                job.get("fingerprint"))
+    if not sibling:
+        return None
+    handled = _identify_finale_disc(job, s, d, titles, remembered, sibling, label,
+                                    disc_name)
+    if handled is not None:
+        return handled
+    found = tv.bonus_disc(titles, s["min_title_seconds"])
+    # The safety net. A disc of a set already filed as TV, which nothing above could
+    # read, used to take the film path: its longest title went to Movies and the rest
+    # were dropped, unasked. A bonus disc and a finale disc both did. Now it is
+    # held with every title, and the person picks episodes, specials or a film.
+    unsure = not found
+    if unsure:
+        found = tv.bonus_disc(titles, s["min_title_seconds"], allow_long=True)
+    if not found:
+        return None
+    choice = _kind_choice(job, s, "tv")
+    if choice == "ignore":
+        return True, _leave_alone(job, "tv")
+
+    series_id = remembered.get("series_id") or sibling.get("series_id")
+    series_name = remembered.get("series_name") or sibling["title"]
+    target = remembered["season"] if remembered.get("season") is not None else 0
+    try:
+        filed = json.loads(sibling.get("episode_plan") or "{}") or {}
+    except (TypeError, ValueError):
+        filed = {}
+    series = {"id": series_id, "name": series_name, "year": filed.get("series_year")}
+    listed = (_guide(series_id, s.get("tmdb_api_key"))[0]
+              if series_id and s.get("tv_metadata", True) else [])
+    first = remembered.get("first_episode")
+    if first is None:
+        first = db.next_episode(series_id, target, series_name=series_name) or 1
+        # A guide's numbered specials keep their numbers, or a media server would show
+        # that special's name and artwork on this disc's featurette.
+        if target == 0:
+            first = max([first] + [e["number"] + 1 for e in listed if e["season"] == 0])
+
+    season, disc_no = tv.season_from_label(label)
+    if season is None and disc_no is None:
+        season, disc_no = tv.season_from_label(disc_name)
+    where = " ".join(p for p in (
+        "S%d" % season if season is not None else "",
+        "Disc %d" % disc_no if disc_no is not None else "") if p) or "Bonus"
+    plan = tv.build_plan(found, season=target, first_episode=first, series=series,
+                         episode_list=listed if target else None)
+    plan.update(bonus=target == 0, disc=disc_no, numbering="", series_options=[series],
+                witness={"source": "wikidata", "verdict": "unavailable",
+                         "show": "unavailable"})
+    for n, row in enumerate(plan["episodes"], 1):
+        row.update(state="pending", include=True)
+        if target == 0:
+            row["episode_title"] = "%s Feature %02d" % (where, n)
+    n = len(plan["episodes"])
+    plan["film_option"] = _film_option(found["episodes"], label)
+    plan["warnings"] = [
+        "This disc isn't laid out like a season, and %s from the same set is already "
+        "filed, so its %d title%s are treated as specials. If this is really an episode, "
+        "change the season and first episode; if it's a film, file it as a film. Neither "
+        "the order nor these names come from a guide, so rename anything you recognise."
+        % (sibling["disc_label"], n, "" if n == 1 else "s")]
+    if unsure:
+        longest = max(found["episodes"], key=lambda t: t["seconds"])
+        plan["warnings"].insert(0, (
+            "Riparr couldn't tell what this disc is. Its longest title runs %d minutes, "
+            "which could be a film or a long episode the guide doesn't match, so it "
+            "hasn't been filed as anything yet." % round(longest["seconds"] / 60.0)))
+
+    db.update_job(job["id"], kind="tv", titles=titles, episode_plan=plan, season=target,
+                  series_id=series_id, title=series_name, disc_label=label or None,
+                  disc_family=disc_family(d), disc_bytes=int(d.get("size_bytes") or 0),
+                  bytes_total=sum(e["bytes"] for e in plan["episodes"]))
+    if choice == "show":
+        question = ("This looks like a bonus disc for %s, with %d title%s. Check it before "
+                    "Riparr rips it." % (series_name, n, "" if n == 1 else "s"))
+        db.stage_end(job["id"])
+        db.update_job(job["id"], state="needs_input", question=question,
+                      phase="Waiting for you")
+        notify.send("needs_you", title=series_name, body=question)
+        return True, None
+    plan["hold"] = {"reason": "unsure" if unsure else "bonus", "question": (
+        "Ripped and ejected. Riparr couldn't tell whether this is episodes, specials or "
+        "a film. Choose, and Riparr files it." if unsure else
+        "Ripped and ejected. This looks like a bonus disc, so these are filed as the "
+        "show's specials once you've checked them.")}
+    db.update_job(job["id"], episode_plan=plan)
+    log.info("Job %d: bonus disc of the %s set, %d titles", job["id"],
+             sibling["disc_label"], n)
+    return True, _commit_season(job, s, d, titles, plan)
+
+
+def _identify_finale_disc(job, s, d, titles, remembered, sibling, label, disc_name):
+    """File a season's last disc -- one long episode and its extras -- under its show.
+    None if it isn't one.
+
+    A series finale and fourteen featurettes on one disc: one episode is too few
+    for `tv.analyse` and too long for `tv.bonus_disc`, so it went to Movies. It needs a
+    filed disc of the same set and season, and the guide's next episode has to run as
+    long as the long title. Held for a person, because this rests on a runtime match.
+    """
+    season, _disc_no = tv.season_from_label(label)
+    if season is None:
+        season, _disc_no = tv.season_from_label(disc_name)
+    if season in (None, 0) or season != sibling.get("season"):
+        return None
+    series_id = remembered.get("series_id") or sibling.get("series_id")
+    series_name = remembered.get("series_name") or sibling["title"]
+    if not series_id or not s.get("tv_metadata", True):
+        return None
+    listed, numbering = _guide(series_id, s.get("tmdb_api_key"))
+    first = (remembered.get("first_episode")
+             if remembered.get("season") == season else None)
+    if first is None:
+        first = db.next_episode(series_id, season, series_name=series_name)
+    found = tv.finale_disc(titles, listed, season, first, s["min_title_seconds"])
+    if not found:
+        return None
+    choice = _kind_choice(job, s, "tv")
+    if choice == "ignore":
+        return True, _leave_alone(job, "tv")
+
+    try:
+        filed = json.loads(sibling.get("episode_plan") or "{}") or {}
+    except (TypeError, ValueError):
+        filed = {}
+    series = {"id": series_id, "name": series_name, "year": filed.get("series_year")}
+    plan = tv.build_plan(found, season=season, first_episode=first, series=series,
+                         episode_list=listed, fit_runtimes=numbering == "tmdb")
+    plan.update(disc=_disc_no, numbering=numbering, series_options=[series],
+                witness={"source": "wikidata", "verdict": "unavailable",
+                         "show": "unavailable"})
+    for row in plan["episodes"]:
+        row.update(state="pending", include=True)
+    plan["extras"] = [{"title_index": t["index"], "seconds": t["seconds"],
+                       "bytes": t.get("bytes") or 0, "extra": True,
+                       "include": s.get("tv_extras") == "all",
+                       "name": "Season %d Extra %d" % (season, n), "state": "pending"}
+                      for n, t in enumerate(found["extras"], 1)]
+    row = plan["episodes"][0]
+    plan["film_option"] = _film_option(found["episodes"], label)
+    plan["warnings"] = [
+        "This disc has one long title and %d extra%s. %s ends right before E%02d, and "
+        "the episode guide's E%02d runs about as long, so the long title is filed as "
+        "that episode. The extras are offered unticked."
+        % (len(plan["extras"]), "" if len(plan["extras"]) == 1 else "s",
+           sibling["disc_label"], first, first)]
+
+    db.update_job(job["id"], kind="tv", titles=titles, episode_plan=plan, season=season,
+                  series_id=series_id, title=series_name, disc_label=label or None,
+                  disc_family=disc_family(d), disc_bytes=int(d.get("size_bytes") or 0),
+                  bytes_total=sum(e["bytes"] for e in plan["episodes"]))
+    name = row.get("episode_title") or "episode %d" % first
+    if choice == "show":
+        question = ("This looks like the last disc of %s season %d: %s and %d extras. "
+                    "Check it before Riparr rips it."
+                    % (series_name, season, name, len(plan["extras"])))
+        db.stage_end(job["id"])
+        db.update_job(job["id"], state="needs_input", question=question,
+                      phase="Waiting for you")
+        notify.send("needs_you", title=series_name, body=question)
+        return True, None
+    plan["hold"] = {"reason": "finale", "question": (
+        "Ripped and ejected. This disc's one long title looks like %s, so it's filed as "
+        "E%02d once you've checked it." % (name, first))}
+    db.update_job(job["id"], episode_plan=plan)
+    log.info("Job %d: last disc of the %s set, %s as E%02d", job["id"],
+             sibling["disc_label"], name, first)
     return True, _commit_season(job, s, d, titles, plan)
 
 
@@ -1948,7 +2887,7 @@ def _leave_alone(job, kind):
     return None
 
 
-def _identify(job, s):
+def _identify(job, s, cancelled=None):
     db.update_job(job["id"], state="identifying",
                   phase=_reading_phase(job.get("disc_family")),
                   started_at=job.get("started_at") or int(time.time()))
@@ -1967,10 +2906,13 @@ def _identify(job, s):
     # DVD tools have not installed yet), it is ripped as a film instead and the user is
     # told: on an auto-ripping box a refused disc is one somebody has to come back for.
     fallback = None
-    if s.get("rip_mode") == BACKUP:
+    if s.get("rip_mode") == BACKUP or job.get("output") == BACKUP:
         ok, why = BK.can_backup(disc_family(d))
         if ok:
             return _identify_backup(job, s, d)
+        if job.get("beside"):
+            # There is an MKV of this disc already; another is not a fallback.
+            raise RipFailed("The whole disc couldn't be backed up, because %s." % why)
         fallback = ("Rips are set to full-disc backup, but %s, so this disc was ripped "
                     "as a film file instead." % why)
         log.warning("Job %d: %s", job["id"], fallback)
@@ -1988,7 +2930,10 @@ def _identify(job, s):
         if fields:
             db.update_job(job["id"], **fields)
 
-    titles = read_titles(d.get("device"), d, on_progress=identify_progress)
+    titles = read_titles(d.get("device"), d, on_progress=identify_progress,
+                         cancelled=cancelled)
+    if not titles:
+        guard_no_titles(d.get("device"))
     if not titles and s.get("music_enabled", True):
         # Nothing MakeMKV can read -- but a burned DVD of MP3s is still a disc of music,
         # and somebody who put it in wants it in their library, not an error.
@@ -2023,7 +2968,9 @@ def _identify(job, s):
         raise RipFailed("Nothing on this disc is longer than %d seconds, so there is "
                         "nothing worth ripping." % s["min_title_seconds"])
 
-    name = job.get("title") or remembered.get("title") or pretty_label(d.get("label"))
+    disc_name = next((t.get("disc_name") for t in titles if t.get("disc_name")), "")
+    name = (job.get("title") or remembered.get("title")
+            or _film_name(disc_name, d.get("label")))
 
     # Two separate questions, and they were one setting until a 3D Blu-ray walked into
     # it. "What do I call this" is answered by the volume label; "which title is the
@@ -2049,8 +2996,8 @@ def _identify(job, s):
             P.eject()
             return None
         # "label" with no label to use is not an answer, so it falls through and asks.
-        if behaviour == "label" and d.get("label"):
-            name = pretty_label(d.get("label")) or d.get("label")
+        if behaviour == "label" and (d.get("label") or disc_name):
+            name = _film_name(disc_name, d.get("label")) or d.get("label") or disc_name
             ask_name = False
 
     if ask_name or ask_title or show:
@@ -2373,8 +3320,19 @@ def _rip_film_extras(job, s, out_dir, cancel_ev):
     job["extras"] = extras
 
 
-def _file_film_extras(job, s, transport, name, kind="movie"):
+def _add_warning(job_id, text):
+    """Beside what the job already says, not instead of it."""
+    have = (db.get_job(job_id) or {}).get("warning") or ""
+    if text not in have:
+        db.update_job(job_id, warning=(have + " " + text).strip())
+
+
+def _file_film_extras(job, s, transport, name, kind="movie", last=False):
     """Put a film's ripped extras in `<film folder>/Featurettes/`. Never fails the film.
+
+    A share that goes away under one leaves it and the rest as they are: either the film's
+    own check notices too, and everything is sent again, or the film is fine and this is
+    called once more with `last`, after which what is missing is said on the job.
 
     Only when the film has a folder of its own. With a template that files every film
     loose in one folder, a Featurettes folder beside them would be everybody's, and Plex
@@ -2397,27 +3355,81 @@ def _file_film_extras(job, s, transport, name, kind="movie"):
         return
     root = _library_root(kind)
     for x in extras:
-        rel = _free_extra_name(transport, "%s/%s/%s.mkv" % (
-            film_dir, EXTRAS_FOLDER, sanitise(x.get("name") or "Extra")))
+        placed = _in_library(x["path"], kind)
         try:
-            if use_direct(s, kind) and x["path"].startswith(root):
+            # Direct mode can look for itself, and has to settle it now: the folder the
+            # extra is sitting in goes when the film is placed.
+            rel = _free_extra_name((lambda n: os.path.lexists(os.path.join(root, n)))
+                                   if placed else transport.taken, "%s/%s/%s.mkv" % (
+                film_dir, EXTRAS_FOLDER, sanitise(x.get("name") or "Extra")))
+            if placed:
                 dest = os.path.join(root, rel)
                 os.makedirs(os.path.dirname(dest), exist_ok=True)
                 os.replace(x["path"], dest)
             else:
                 r = transport.put(x["path"], rel)
+                if r.get("dropped"):
+                    raise SH.NoAnswer(r.get("error"))
                 if not r.get("ok"):
                     raise OSError(r.get("error"))
             x["state"], x["remote_name"] = "done", rel
-        except OSError as e:
+        except (OSError, SH.NoAnswer) as e:
+            if isinstance(e, SH.NoAnswer) and not last:
+                log.warning("Job %d: the share went away under extra %s", job["id"], x["name"])
+                break
             x["state"], x["error"] = "failed", str(e)
             log.warning("Job %d: couldn't file extra %s: %s", job["id"], x["name"], e)
         for y in all_x:
             if y["index"] == x["index"]:
                 y.update(x)
-    db.update_job(job["id"], extras=all_x)
-    log.info("Job %d: %d extra%s filed beside the film", job["id"], len(extras),
-             "" if len(extras) == 1 else "s")
+        # Each as it lands, so a film that has to be sent again doesn't bring its extras
+        # with it as "(2)".
+        db.update_job(job["id"], extras=all_x)
+    filed = sum(x["state"] == "done" for x in extras)
+    log.info("Job %d: %d of %d extras filed beside the film", job["id"], filed, len(extras))
+    lost = [x["name"] for x in extras if x["state"] == "failed"]
+    if lost:
+        _add_warning(job["id"], "The film is in your library, but these extras couldn't be "
+                                "put beside it: %s." % ", ".join(lost))
+
+
+def scan_minlength():
+    """The shortest title MakeMKV is told to list, in the scan and in the rip alike.
+
+    The same for both, because it decides the *numbering*: MakeMKV numbers the titles
+    that pass, so a rip that filtered at 600 seconds after a scan that filtered at 120
+    asked for title 1 and got a different title 1. On a real Blu-ray that was a 21-minute
+    featurette instead of the film. Riparr does its own filtering on the setting; this
+    only has to be low enough not to hide anything the setting allows.
+    """
+    return min(DEFAULT_MIN_TITLE, int(_settings().get("min_title_seconds")
+                                      or DEFAULT_MIN_TITLE))
+
+
+def _apply_tracks(job, s, title_index):
+    """Tell MakeMKV which of this title's tracks to keep. Never fails a rip: the worst
+    a problem here may do is keep too much."""
+    from . import makemkv as MK
+    try:
+        title = next((t for t in _titles_cache["titles"] or []
+                      if int(t["index"]) == int(title_index)), None)
+        rules, said = TR.selection((title or {}).get("tracks"), s)
+        MK.set_selection(rules)
+        if rules or said:
+            log.info("Job %d: tracks for title %s: %s", job["id"], title_index,
+                     "; ".join(x for x in (rules, said) if x))
+    except Exception:
+        log.exception("Job %d: couldn't set which tracks to keep; keeping all of them",
+                      job["id"])
+        try:
+            MK.set_selection("")
+        except Exception:
+            pass
+
+
+# No line of output and no growth in the file for this long. MakeMKV is silent while it
+# decrypts and while a drive retries a bad patch; neither comes near it.
+STALL_SECONDS = 30 * 60
 
 
 def _run_makemkv(job, s, title_index, out_dir, cancel_ev, total_bytes,
@@ -2431,90 +3443,89 @@ def _run_makemkv(job, s, title_index, out_dir, cancel_ev, total_bytes,
     """
     binary = shutil.which("makemkvcon") or "/usr/local/bin/makemkvcon"
     cmd = [binary, "-r", "--progress=-same",
-           "--minlength=%d" % s["min_title_seconds"],
+           "--minlength=%d" % scan_minlength(),
            "mkv", _disc_arg(job.get("_device")), str(title_index), out_dir]
+    _apply_tracks(job, s, title_index)
     log.info("Job %d: %s", job["id"], " ".join(cmd))
 
-    proc = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
-                            text=True, bufsize=1)
     last_msg = ""
     failure = []                    # (where, text) from the first MSG that means it failed
     first_byte_at = None
     last_progress = 0.0
+    rc, silent = None, None
     try:
-        for line in proc.stdout:
-            if cancel_ev.is_set():
-                proc.terminate()
-                raise Cancelled()
-            line = line.strip()
-            m = PRGV.match(line)
-            if m:
-                # Most lines are skipped outright: the listing and the write below are
-                # the cost, and a line that arrives 20 ms after the last adds nothing.
-                # The first-byte check lives past this gate, so it still fires the first
-                # time the branch runs and finds a file, at most one interval late.
-                # Monotonic, not wall time: the box has no RTC, and an NTP step backwards
-                # during a rip would otherwise mute progress for the length of the step.
-                now = time.monotonic()
-                if now - last_progress < PROGRESS_INTERVAL:
+        with _ToolOutput(cmd, cancelled=cancel_ev.is_set, stall=STALL_SECONDS,
+                         grown=lambda: _output_size(out_dir)) as tool:
+            for line in tool:
+                line = line.strip()
+                m = PRGV.match(line)
+                if m:
+                    # Most lines are skipped outright: the listing and the write below are
+                    # the cost, and a line that arrives 20 ms after the last adds nothing.
+                    # The first-byte check lives past this gate, so it still fires the first
+                    # time the branch runs and finds a file, at most one interval late.
+                    # Monotonic, not wall time: the box has no RTC, and an NTP step backwards
+                    # during a rip would otherwise mute progress for the length of the step.
+                    now = time.monotonic()
+                    if now - last_progress < PROGRESS_INTERVAL:
+                        continue
+                    last_progress = now
+                    # Progress comes from the file that is actually growing, not from
+                    # MakeMKV's operation counter. Neither PRGV field can drive one
+                    # continuous bar: field 1 restarts on every sub-operation (title sets,
+                    # contents, decrypt, save) and field 2 restarts once, when the save
+                    # begins. Both read past 90% while the process had written literally
+                    # zero bytes and staging was empty -- a bar that is smooth and wrong.
+                    #
+                    # The output file's size against the title's expected size is what a
+                    # person means by "how far along is it". PRGV still drives this branch
+                    # because it is MakeMKV's heartbeat; it just no longer supplies the
+                    # number. Before the file exists this reports 0, which the interface
+                    # already renders as an indeterminate sweep.
+                    done = _output_size(out_dir)
+                    if done and not first_byte_at:
+                        first_byte_at = time.time()
+                        if on_first_byte:
+                            on_first_byte()
+                    # `total_bytes` is MakeMKV's estimate, so the finished file can
+                    # overshoot it. Hold just short of full until the process has actually
+                    # exited: a bar that sits at 100% while work continues is the same lie
+                    # as one that sits at zero while work happens.
+                    if total_bytes and done > total_bytes:
+                        done = int(total_bytes * 0.99)
+                    # Rate is measured from the first byte on disk, so the minutes of
+                    # decryption before the save do not drag the estimate down.
+                    eta = None
+                    frac = (done / total_bytes) if total_bytes else 0
+                    if first_byte_at and frac > 0.01:
+                        writing = time.time() - first_byte_at
+                        if writing > 5:
+                            eta = int(writing / frac - writing)
+                    if on_progress:
+                        on_progress(done, eta, last_msg or "Reading the disc")
                     continue
-                last_progress = now
-                # Progress comes from the file that is actually growing, not from
-                # MakeMKV's operation counter. Neither PRGV field can drive one
-                # continuous bar: field 1 restarts on every sub-operation (title sets,
-                # contents, decrypt, save) and field 2 restarts once, when the save
-                # begins. Both read past 90% while the process had written literally
-                # zero bytes and staging was empty -- a bar that is smooth and wrong.
-                #
-                # The output file's size against the title's expected size is what a
-                # person means by "how far along is it". PRGV still drives this branch
-                # because it is MakeMKV's heartbeat; it just no longer supplies the
-                # number. Before the file exists this reports 0, which the interface
-                # already renders as an indeterminate sweep.
-                done = _output_size(out_dir)
-                if done and not first_byte_at:
-                    first_byte_at = time.time()
-                    if on_first_byte:
-                        on_first_byte()
-                # `total_bytes` is MakeMKV's estimate, so the finished file can
-                # overshoot it. Hold just short of full until the process has actually
-                # exited: a bar that sits at 100% while work continues is the same lie
-                # as one that sits at zero while work happens.
-                if total_bytes and done > total_bytes:
-                    done = int(total_bytes * 0.99)
-                # Rate is measured from the first byte on disk, so the minutes of
-                # decryption before the save do not drag the estimate down.
-                eta = None
-                frac = (done / total_bytes) if total_bytes else 0
-                if first_byte_at and frac > 0.01:
-                    writing = time.time() - first_byte_at
-                    if writing > 5:
-                        eta = int(writing / frac - writing)
-                if on_progress:
-                    on_progress(done, eta, last_msg or "Reading the disc")
-                continue
-            m = PRGC.match(line)
-            if m:
-                last_msg = m.group(1)
-                continue
-            # MSG lines are MakeMKV's running commentary -- "Automatic SDF downloading
-            # is disabled or failed", "Title #22 has length of 33 seconds which is less
-            # than minimum". Accurate, addressed to somebody debugging MakeMKV, and
-            # alarming on an appliance: the word "failed" during a healthy rip is how
-            # you get someone pulling the cable. PRGC (the operation name) is what the
-            # phase line shows; MSG stays in the log where it is useful.
-            m = MSG.match(line)
-            if m:
-                log.info("Job %d: %s", job["id"], m.group(2))
-                why = _makemkv_failure(m.group(2))
-                if why and not failure:
-                    failure.append(why)
-    finally:
-        try:
-            proc.stdout.close()
-        except Exception:
-            pass
-    rc = proc.wait()
+                m = PRGC.match(line)
+                if m:
+                    last_msg = m.group(1)
+                    continue
+                # MSG lines are MakeMKV's running commentary -- "Automatic SDF downloading
+                # is disabled or failed", "Title #22 has length of 33 seconds which is less
+                # than minimum". Accurate, addressed to somebody debugging MakeMKV, and
+                # alarming on an appliance: the word "failed" during a healthy rip is how
+                # you get someone pulling the cable. PRGC (the operation name) is what the
+                # phase line shows; MSG stays in the log where it is useful.
+                m = MSG.match(line)
+                if m:
+                    log.info("Job %d: %s", job["id"], m.group(2))
+                    why = _makemkv_failure(m.group(2))
+                    if why and not failure:
+                        failure.append(why)
+            rc = tool.wait()
+    except _Silent as e:
+        log.error("Job %d: makemkvcon stopped: %s.", job["id"], e)
+        silent = ("stall", "The drive stopped answering partway through this disc. Clean "
+                           "the disc and try again; if it happens with others, unplug "
+                           "the drive and plug it back in.")
 
     produced = sorted(f for f in os.listdir(out_dir) if f.lower().endswith(".mkv"))
     if rc != 0 or not produced or failure:
@@ -2525,7 +3536,7 @@ def _run_makemkv(job, s, title_index, out_dir, cancel_ev, total_bytes,
                 os.remove(os.path.join(out_dir, f))
             except OSError:
                 pass
-        where, text = failure[0] if failure else ("read", None)
+        where, text = silent or (failure[0] if failure else ("read", None))
         err = RipFailed(text or "MakeMKV couldn't read this disc. If it's dirty or "
                                 "scratched, clean it and try again.")
         err.where = where
@@ -2579,6 +3590,8 @@ EXTRAS_FOLDER = "Featurettes"
 
 def episode_label(row):
     """`S01E03`, or `S01E03-E04` for a two-episode file. For progress lines and logs."""
+    if row.get("extra") and row.get("special"):
+        return "S%02dE%02d" % (int(row["special"]["season"]), int(row["special"]["episode"]))
     if row.get("extra"):
         return row.get("name") or "an extra"
     season = row.get("season")
@@ -2656,7 +3669,7 @@ def _rip_season(job, s, cancel_ev):
 
         _cool_down(job, s, cancel_ev, where)
         db.update_job(job["id"], phase=where)
-        path, err = None, None
+        path, err, stalled = None, None, False
         for attempt in range(3):
             if cancel_ev.is_set():
                 raise Cancelled()
@@ -2675,6 +3688,11 @@ def _rip_season(job, s, cancel_ev):
                 err = e
                 log.warning("Job %d: %s failed (attempt %d): %s", job["id"],
                             episode_label(row), attempt + 1, e)
+                if getattr(e, "where", "") == "stall":
+                    # Half an hour has gone on this one already, and a drive that has
+                    # stopped answering will take another half for each of the rest.
+                    stalled = True
+                    break
                 # A share that stalled once may stall again. Write the retry to the
                 # card when there is room, and let the sender upload it like any card
                 # rip -- `_transfer_season` handles a season that is part each.
@@ -2692,7 +3710,15 @@ def _rip_season(job, s, cancel_ev):
             row["state"] = "failed"
             row["error"] = str(err)
             row.pop("path", None)
+            if stalled:
+                # The rest are marked as not read, so what was read is filed and putting
+                # the disc back in reads only these.
+                for left in rows[n:]:
+                    if left.get("state") not in ("ripped", "done"):
+                        left["state"], left["error"] = "failed", str(err)
             db.update_job(job["id"], episode_plan=plan)
+            if stalled:
+                break
             continue
         row["state"] = "ripped"
         row.pop("error", None)
@@ -2856,7 +3882,11 @@ def _transfer(job, s, local_path, cancel_ev):
     # gigabytes back over a network they are already on. `_library_root(kind)` has to
     # be the same root `_job_dir` wrote into, or this silently falls through to a full
     # re-upload of a file that is already where it needs to be.
-    if use_direct(s, kind) and local_path.startswith(_library_root(kind)):
+    _wait_for_mount(job, local_path, title, cancel_ev)
+    if _in_library(local_path, kind):
+        filed = _already_filed(job, local_path, _library_root(kind))
+        if filed:
+            return transport, filed, local_path
         # Extras first: placing the film tidies the job folder they are sitting in.
         _file_film_extras(job, s, transport, name, kind)
         return _place_directly(job, s, local_path, name, transport, kind)
@@ -2866,9 +3896,10 @@ def _transfer(job, s, local_path, cancel_ev):
     _wait_for_share(job, transport, title, cancel_ev)
 
     name, warning = _avoid_clobbering(transport, name, job, s)
+    before = _started_sending(job, name)
     if warning:
         log.warning("Job %d: %s", job["id"], warning)
-        db.update_job(job["id"], warning=warning)
+        _add_warning(job["id"], warning)
 
     total = os.path.getsize(local_path)
     db.stage_start(job["id"], "upload")
@@ -2892,6 +3923,10 @@ def _transfer(job, s, local_path, cancel_ev):
     if cancel_ev.is_set():
         raise Cancelled()
     if not r.get("ok"):
+        if r.get("untouched") and not before:
+            # Nothing of this job's is there, this time or any time before.
+            db.update_job(job["id"], remote_name=None)
+        _share_dropped(job, transport, title, r)
         raise RipFailed("Couldn't write to your library: %s" % r.get("error"))
     _file_film_extras(job, s, transport, name, kind)
     db.stage_end(job["id"])
@@ -2903,7 +3938,33 @@ def _transfer(job, s, local_path, cancel_ev):
     return transport, name, local_path
 
 
-def _avoid_clobbering(transport, name, job, s):
+def _already_filed(job, local_path, root):
+    """The name this job's rip already has in the library, if it got that far before a
+    restart. Filing it again would find a file at its own name and take it for somebody
+    else's, and "Film" became "Film - DVD" with a warning about a disc that never was."""
+    name = (db.get_job(job["id"]) or {}).get("remote_name")
+    return name if name and os.path.join(root, name) == local_path else None
+
+
+def _started_sending(job, name):
+    """Did this same job already begin writing to `name`, before a restart or a NAS that
+    went away? What is there is then its own, whole or not."""
+    return bool(name) and (db.get_job(job["id"]) or {}).get("remote_name") == name
+
+
+def _taken(job, transport, name):
+    """Is something already at this name? Waits for a share that can't say: recording the
+    name on the strength of no answer made whatever was there look like this job's own.
+    Counted like any other drop, for a share that answers everything but this."""
+    try:
+        return transport.taken(name)
+    except SH.NoAnswer as e:
+        _share_dropped(job, transport, job.get("title") or "A disc",
+                       {"dropped": True, "error": "no answer about %s" % e})
+        raise                                # not reached: a drop is always raised above
+
+
+def _avoid_clobbering(transport, name, job, s, started=None):
     """Never overwrite somebody else's copy of the film. Returns (name, warning).
 
     The destination is built from the *title*, so the DVD and the Blu-ray of the same
@@ -2916,17 +3977,21 @@ def _avoid_clobbering(transport, name, job, s):
     is what Re-rip is for. Anything else gets a source tag on the end -- Plex and
     Jellyfin both read several files in one movie folder as versions of the same film,
     so the two copies sit side by side and the user picks.
+
+    `started` says whether this job had already begun writing to `name`. A season says so
+    itself, because there the job's recorded name is only the last episode's.
     """
-    try:
-        if transport.size(name) is None:
-            return name, None                      # nothing there; nothing to protect
-    except Exception:
-        return name, None                          # cannot ask: proceed as before
+    if not _taken(job, transport, name):
+        return name, None                          # nothing there; nothing to protect
+    if started is None:
+        started = _started_sending(job, name)
 
     prior = db.job_for_remote_name(name)
     mine = job.get("fingerprint") or ""
     if prior and (prior.get("fingerprint") or "") == mine and mine:
         return name, None                          # the same disc, ripped again
+    if not prior and started:
+        return name, None                          # this job's own, from before
 
     tag = SOURCE_TAG.get(job.get("disc_family") or "")
     if not tag:
@@ -2961,7 +4026,7 @@ def _place_directly(job, s, local_path, name, transport, kind="movie"):
     name, warning = _avoid_clobbering(transport, name, job, s)
     if warning:
         log.warning("Job %d: %s", job["id"], warning)
-        db.update_job(job["id"], warning=warning)
+        _add_warning(job["id"], warning)
 
     # `name` is relative to the *configured library path*, which is
     # "SHARE/subdirectory" -- and the mount is only the share. Joining it to the mount
@@ -3001,6 +4066,12 @@ def _episode_name(job, s, plan, row):
     off a rendered episode path rather than assumed, so a custom template moves the
     extras with the episodes.
     """
+    if row.get("extra") and row.get("special"):
+        sp = row["special"]
+        return _episode_name(job, s, plan, dict(
+            season=int(sp["season"]), episode=int(sp["episode"]),
+            episode_last=int(sp["episode"]), episode_title=row.get("name") or "",
+            extra=False))
     if row.get("extra"):
         probe = dict(season=plan.get("season") if plan.get("season") is not None else 1,
                      episode=1, episode_last=1, episode_title="", extra=False)
@@ -3045,8 +4116,8 @@ def _transfer_season(job, s, base, cancel_ev):
         raise RipFailed("There's no library share configured, so the rip has nowhere "
                         "to go. It's still on the card.")
     transport = SH.Transport(share)
-    direct = use_direct(s, "tv")
     root = _library_root("tv")
+    _wait_for_mount(job, base, job.get("title") or "A season", cancel_ev)
 
     pending = [r for r in rows if r.get("state") not in ("done", "failed")]
     for n, row in enumerate(pending, 1):
@@ -3057,23 +4128,50 @@ def _transfer_season(job, s, base, cancel_ev):
         # parking the job would resurrect one that can only fail on the next boot.
         if cancel_ev.is_set():
             raise Cancelled()
-        if n > 1 and not direct and power.at_step_boundary():
+        if n > 1 and not _in_library(row.get("path"), "tv") and power.at_step_boundary():
             raise Deferred()
         local = row.get("path")
+        direct = _in_library(local, "tv")
+        # Where an earlier attempt at this same episode was putting it. Kept on the row,
+        # because the job has one recorded name and two extras can be called the same.
+        claimed = row.get("sending_to")
+        if claimed and db.filed_since(claimed, row.get("sending_at") or 0, job["id"]):
+            claimed = None                   # another disc has filed something there since
+        if direct and claimed and local and not os.path.exists(local) and os.path.exists(
+                os.path.join(root, claimed)):
+            # Moved into place, and the power went before that was written down.
+            row["path"] = local = os.path.join(root, claimed)
         if not local or not os.path.exists(local):
+            _wait_for_mount(job, local, job.get("title") or "A season", cancel_ev)
             raise RipFailed("%s went missing from the card before it could be sent."
                             % episode_label(row))
         name = _episode_name(job, s, plan, row)
-        if row.get("extra"):
-            name = _free_extra_name(transport, name)
         where = "Sending %s — %d of %d" % (episode_label(row), n, len(pending))
+        if not direct:
+            # First: a share that isn't answering says "nothing there" to both of the
+            # questions below.
+            _wait_for_share(job, transport, job.get("title") or "A season", cancel_ev,
+                            what="episodes")
+        before = bool(claimed) and row.get("sending_as") == name
+        if before:
+            name = claimed
+        else:
+            row["sending_as"] = name
+            if row.get("extra"):
+                name = _free_extra_name(lambda n: _taken(job, transport, n), name)
+            if not direct:
+                name, warning = _avoid_clobbering(transport, name, job, s, started=False)
+                if warning:
+                    log.warning("Job %d: %s", job["id"], warning)
+            row["sending_to"], row["sending_at"] = name, int(time.time())
 
         db.stage_start(job["id"], "upload")
         db.update_job(job["id"], state="transferring", phase=where,
                       bytes_sent=0, bytes_total=os.path.getsize(local),
-                      dest_path=transport.describe(name), remote_name=name)
+                      dest_path=transport.describe(name), remote_name=name,
+                      episode_plan=plan)
 
-        if direct and local.startswith(root):
+        if direct and local != os.path.join(root, name):
             # Already on the share -- MakeMKV wrote it there. A rename inside one
             # filesystem, not a re-upload. `_place_directly` is not reused here because
             # it tidies the whole job directory afterwards, which on a season disc
@@ -3084,14 +4182,13 @@ def _transfer_season(job, s, base, cancel_ev):
                 os.replace(local, dest)
             except OSError:
                 shutil.move(local, dest)
-            row["path"] = dest
-            local = dest
+            row["path"] = local = dest
+            # Now, not once it has been checked: a share that drops during the check, or
+            # a restart, would otherwise come back to look for a file that has moved.
+            db.update_job(job["id"], episode_plan=plan)
             log.info("Job %d: %s filed directly (%s)", job["id"],
                      episode_label(row), dest)
-        else:
-            name, warning = _avoid_clobbering(transport, name, job, s)
-            if warning:
-                log.warning("Job %d: %s", job["id"], warning)
+        elif not direct:
             total = os.path.getsize(local)
             started = time.time()
 
@@ -3103,13 +4200,15 @@ def _transfer_season(job, s, base, cancel_ev):
                                               - (time.time() - _started))
                               if frac > 0.02 else None)
 
-            _wait_for_share(job, transport, job.get("title") or "A season", cancel_ev,
-                            what="episodes")
-
             r = transport.put(local, name, progress=progress, cancel=cancel_ev)
             if cancel_ev.is_set():
                 raise Cancelled()
             if not r.get("ok"):
+                if r.get("untouched") and not before:
+                    row.pop("sending_to", None)      # nothing of this job's was ever there
+                    db.update_job(job["id"], episode_plan=plan)
+                _share_dropped(job, transport, job.get("title") or "A season", r,
+                               what="episodes")
                 raise RipFailed("Couldn't write %s to your library: %s"
                                 % (episode_label(row), r.get("error")))
             db.update_job(job["id"], bytes_sent=total)
@@ -3120,11 +4219,13 @@ def _transfer_season(job, s, base, cancel_ev):
         row["state"] = "done"
         row["remote_name"] = name
         row["dest"] = transport.describe(name)
+        for k in ("sending_to", "sending_as", "sending_at"):
+            row.pop(k, None)
         db.update_job(job["id"], episode_plan=plan)
         log.info("Job %d: %s is in the library (%s)", job["id"],
                  episode_label(row), name)
 
-    if direct:
+    if _in_library(base, "tv"):
         # Every episode has been renamed out of .riparr-incoming/job-N, which leaves
         # its empty ep-NN folders sitting in the library share. The card copy is a
         # different place and is kept or not by keep_local_copy, as for a film.
@@ -3133,7 +4234,7 @@ def _transfer_season(job, s, base, cancel_ev):
     return transport, _season_folder(job, s, plan, rows), base
 
 
-def _free_extra_name(transport, name):
+def _free_extra_name(taken, name):
     """`name`, or `name (2)`, `(3)`... -- whichever is not taken.
 
     Every season of a show shares one Featurettes folder, and extras are named by hand
@@ -3144,11 +4245,8 @@ def _free_extra_name(transport, name):
     stem, ext = os.path.splitext(name)
     candidate, n = name, 1
     while True:
-        try:
-            if transport.size(candidate) is None:
-                return candidate
-        except Exception:
-            return candidate                 # cannot ask: proceed as before
+        if not taken(candidate):
+            return candidate
         n += 1
         candidate = "%s (%d)%s" % (stem, n, ext)
 
@@ -3185,9 +4283,8 @@ def _verify(job, s, transport, name, local_path):
     if local_path.startswith(P.LIBRARY_MOUNT) and mode == "deep":
         log.info("Job %d: deep verification is not possible on a direct rip; "
                  "checking the size instead.", job["id"])
-        db.update_job(job["id"], warning="Written straight to your library, so there "
-                                         "is no second copy to hash. Riparr checked "
-                                         "the size instead.")
+        _add_warning(job["id"], "Written straight to your library, so there is no second "
+                                "copy to hash. Riparr checked the size instead.")
         mode = "quick"
 
     db.stage_start(job["id"], "verify")
@@ -3202,6 +4299,7 @@ def _verify(job, s, transport, name, local_path):
     r = SH.verify_remote(transport, name, local_path, progress=progress, mode=mode)
     db.stage_end(job["id"])
     if not r.get("ok"):
+        _share_dropped(job, transport, job.get("title") or "A disc", r)
         raise RipFailed("The file reached your library but didn't verify: %s"
                         % r.get("error"))
     db.update_job(job["id"], verified_mode=r.get("mode") or mode)
@@ -3209,10 +4307,31 @@ def _verify(job, s, transport, name, local_path):
 
 # ── stage 5: tidy up ──
 
+def _handoff(job_id, transport, name, files=None):
+    """What a finished rip's webhook says about it, for whatever encodes or files it next.
+
+    Paths are inside the share, because the machine reading this has the share mounted
+    somewhere of its own and only that part is the same for both. `path` is the film, or
+    the folder when there is one; `files` is every video or track, when they are known.
+    """
+    job = db.get_job(job_id) or {}
+    output = job.get("output") or MKV
+    kind = {BACKUP: "backup", ISO: "iso", MU.FILES: "files"}.get(output) \
+        or job.get("kind") or "movie"
+    if files is None:
+        files = [name] if output in (MKV, ISO) else []
+    return {"id": job.get("id"), "type": kind,
+            "title": job.get("title") or job.get("disc_label"),
+            "year": job.get("year"), "season": job.get("season"),
+            "disc": job.get("disc_family"), "disc_label": job.get("disc_label"),
+            "share": SH.describe(transport.host, transport.share),
+            "path": transport.inside(name), "files": [transport.inside(f) for f in files]}
+
+
 def _finish(job, s, transport, name, local_path, sent_from_card=False):
     now = int(time.time())
     db.stage_end(job["id"], at=now)
-    if job.get("fingerprint"):
+    if job.get("fingerprint") and not job.get("beside"):
         db.record_disc(job["fingerprint"], label=job.get("disc_label"),
                        title=job.get("title"), kind=job.get("kind") or "movie",
                        ripped_at=now,
@@ -3234,7 +4353,7 @@ def _finish(job, s, transport, name, local_path, sent_from_card=False):
     # very likely already back on a shelf -- or replaced by the next one, which would
     # be spat out by an eject that thinks it is being helpful.
     if not sent_from_card:
-        P.eject()
+        _give_back(job, s)
     log.info("Job %d finished: %s", job["id"], transport.describe(name))
     try:
         sweep_incoming()
@@ -3244,7 +4363,8 @@ def _finish(job, s, transport, name, local_path, sent_from_card=False):
             else "Saved as a disc image and verified" if job.get("output") == ISO
             else "Ripped and verified")
     notify.send("done", title=job.get("title") or job.get("disc_label") or "A disc",
-                body="%s. It's in your library at %s." % (what, transport.describe(name)))
+                body="%s. It's in your library at %s." % (what, transport.describe(name)),
+                job=_handoff(job["id"], transport, name))
 
 
 def _hold_after_rip(job):
@@ -3258,9 +4378,10 @@ def _hold_after_rip(job):
     plan = job["_plan"]
     hold = plan["hold"]
     db.stage_end(job["id"])
-    db.update_job(job["id"], state="needs_input", question=hold["question"],
-                  phase="Ripped — waiting to be named", eta_seconds=None,
-                  episode_plan=plan)
+    if not db.advance_job(job["id"], state="needs_input", question=hold["question"],
+                          phase="Ripped — waiting to be named", eta_seconds=None,
+                          episode_plan=plan):
+        raise Cancelled()                    # while the disc was being ejected
     log.info("Job %d ripped and held: %s", job["id"], hold["question"])
     if not _settle_held(job["id"]):
         notify.send("needs_you", title=plan.get("series") or job.get("title") or "A disc",
@@ -3361,7 +4482,10 @@ def _finish_season(job, s, transport, folder, base, sent_from_card=False):
                 body="%d episode%s%s ripped and verified%s. They're in your library at %s."
                      % (len(rows), "" if len(rows) == 1 else "s",
                         (" and %d extra%s" % (len(extras), "" if len(extras) == 1 else "s"))
-                        if extras else "", span, transport.describe(folder)))
+                        if extras else "", span, transport.describe(folder)),
+                job=_handoff(job["id"], transport, folder,
+                             [r["remote_name"] for r in season_rows(plan)
+                              if r.get("remote_name")]))
 
 
 def _finish_partial_season(job, plan, missing, transport, folder):
@@ -3487,7 +4611,7 @@ def _rip_backup(job, s, cancel_ev):
     """Copy the whole disc into the job's scratch folder. Returns the folder."""
     direct = use_direct(s, "movie")
     job_dir = _job_dir(job["id"], direct=direct, kind="movie")
-    if job.get("fingerprint"):
+    if job.get("fingerprint") and not job.get("beside"):
         db.record_disc(job["fingerprint"], label=job.get("disc_label"),
                        title=job.get("title"), kind="movie",
                        size_bytes=job.get("disc_bytes") or 0,
@@ -3512,6 +4636,10 @@ def _rip_backup(job, s, cancel_ev):
     except BK.BackupFailed as e:
         raise RipFailed(str(e))
 
+    if s.get("backup_format") == "iso":
+        said = _backup_to_iso(job, s, job_dir, folder, cancel_ev)
+        warning = " ".join(x for x in (warning, said) if x) or None
+
     size = BK.tree_size(folder)
     db.stage_end(job["id"])
     fields = {"local_path": folder, "bytes_ripped": size, "bytes_total": size,
@@ -3521,6 +4649,43 @@ def _rip_backup(job, s, cancel_ev):
         fields["warning"] = " ".join(w for w in (job.get("warning"), warning) if w)
     db.update_job(job["id"], **fields)
     return folder
+
+
+def _backup_to_iso(job, s, job_dir, folder, cancel_ev):
+    """Replace a finished backup folder's contents with one image of them. Returns a
+    warning when it was left as it is.
+
+    The image sits in the same folder the disc's files were in, so everything after this
+    -- sending, verifying, filing, the purge -- is the same tree of files it always was,
+    and it lands as `Film (Year)/Film (Year).iso`, which is where media servers look.
+    """
+    if not BK.iso_tool():
+        return ("Kept as a folder: the tool that makes disc images isn't installed yet "
+                "(Settings → Ripping).")
+    # Nothing more is needed from the disc, and packing 40 GB takes a while.
+    job["_ejected"] = True
+    P.eject()
+    name = sanitise(os.path.basename(_backup_name(job, s))) or "Disc"
+    out = os.path.join(job_dir, "image", name + ".iso")
+    total = BK.tree_size(folder)
+
+    def progress(done, eta):
+        db.update_job(job["id"], phase="Packing the disc into one ISO file",
+                      eta_seconds=eta, bytes_ripped=done,
+                      stage_pct=round((done / total) if total else 0, 4))
+
+    try:
+        BK.make_iso(folder, out, job.get("disc_family") or "bluray",
+                    job.get("disc_label"), cancel_ev, progress, log)
+    except BK.BackupCancelled:
+        raise Cancelled()
+    except BK.BackupFailed as e:
+        shutil.rmtree(os.path.join(job_dir, "image"), ignore_errors=True)
+        log.warning("Job %d: %s", job["id"], e)
+        return "Kept as a folder. %s" % e
+    shutil.rmtree(folder)
+    os.rename(os.path.join(job_dir, "image"), folder)
+    return None
 
 
 def _backup_name(job, s):
@@ -3533,6 +4698,8 @@ def _backup_name(job, s):
     rel = _render_template(s.get("movie_template") or _TEMPLATES["movie"][1],
                            title, job.get("_year"), source=job.get("disc_family"))
     base = os.path.dirname(rel) or os.path.splitext(rel)[0] or sanitise(title)
+    if job.get("beside"):
+        folder = db.clean_folder(s.get("backup_folder")) or "Disc Backups"
     return "%s/%s" % (folder, base) if folder else base
 
 
@@ -3562,6 +4729,8 @@ def _backup_destination(name, job, exists):
                           "was overwritten." % (os.path.basename(name),
                                                 os.path.basename(cand))), False
         prior = db.job_for_remote_name(cand)
+        if not prior and _started_sending(job, cand):
+            return cand, None, True
         if (mine and prior and prior.get("output") == BACKUP
                 and (prior.get("fingerprint") or "") == mine):
             return cand, None, True
@@ -3578,6 +4747,12 @@ SHARE_GIVE_UP = 6 * 3600    # on the clock, from the first miss
 _share_away = {}
 
 
+# Times a share has gone away in the middle of a send, for each job. A NAS that answers
+# and then falls over on every large write would otherwise be sent the same film for ever.
+_dropped = {}
+DROPS_ALLOWED = 5
+
+
 def _wait_for_share(job, transport, title, cancel_ev, what="rip"):
     """D11's backpressure: the copy is safe on the card, so a sleeping NAS is a wait,
     never a failure. One look, not a loop -- an unanswered share raises `ShareAway`
@@ -3587,23 +4762,75 @@ def _wait_for_share(job, transport, title, cancel_ev, what="rip"):
     Two things were wrong with that: the share could be replaced in Settings and the loop
     would never know, and the six-hour limit counted thirty seconds per sixty slept.
     """
-    now = time.time()
     if transport.reachable():
         _share_away.pop(job["id"], None)
         return
     if cancel_ev.is_set():
         raise Cancelled()
+    _come_back_later(job, title, what, "safe on the card")
+
+
+def _finished_but_away(job_id):
+    """A finished rip on a library share that has just been unmounted under it?
+
+    Then whatever error that caused on the way out is the share's, not the rip's.
+    """
+    try:
+        row = db.get_job(job_id) or {}
+        return (row.get("state") not in db.FINAL_STATES and _whole(row)
+                and _mount_away(row.get("local_path")))
+    except sqlite3.Error:
+        return False
+
+
+def _wait_for_mount(job, path, title, cancel_ev, what="rip"):
+    """The same for a rip that was written straight to the library: until the share is
+    mounted again there is no telling whether it is there."""
+    if not _mount_away(path):
+        return
+    if cancel_ev.is_set():
+        raise Cancelled()
+    # Asking again is harmless and cheap, and after a boot that beat the NAS to it,
+    # nothing else would.
+    P.request_remount()
+    _come_back_later(job, title, what, "already on your library share")
+
+
+def _share_dropped(job, transport, title, result, what="rip"):
+    """After a send that failed: wait for the share if that is why. Returns if it isn't.
+
+    Nobody has to press Retry for a NAS that restarted in the night.
+    """
+    if not result.get("dropped") and transport.reachable():
+        return
+    ev = _cancel.get(job["id"])
+    if ev and ev.is_set():
+        raise Cancelled()                # asking a dead share takes a while
+    n = _dropped[job["id"]] = _dropped.get(job["id"], 0) + 1
+    if n > DROPS_ALLOWED:
+        _dropped.pop(job["id"], None)
+        raise GaveUp("Your library share keeps going away while the %s is being sent "
+                        "(%d times now). It's safe on the card — check the NAS and its "
+                        "network, then retry this job." % (what, n))
+    log.warning("Job %d: the share went away during the send (%s); will start it again.",
+                job["id"], result.get("error"))
+    _come_back_later(job, title, what, "safe on the card")
+
+
+def _come_back_later(job, title, what, where):
+    """Note that the share is away, tell the user the first time, and raise."""
+    now = time.time()
     first = _share_away.get(job["id"], (now, 0))[0]
     if job["id"] not in _share_away:
         log.info("Job %d: the share is unreachable; waiting.", job["id"])
         notify.send("share_lost", title=title,
-                    body="Your library share isn't answering. The %s is safe on the "
-                         "card and will finish on its own when the share is back." % what)
+                    body="Your library share isn't answering. The %s is %s and will "
+                         "finish on its own when the share is back." % (what, where))
         db.update_job(job["id"], phase="Waiting for your library to come back")
     if now - first > SHARE_GIVE_UP:
         _share_away.pop(job["id"], None)
-        raise RipFailed("Your library share hasn't answered in six hours. The %s is "
-                        "safe on the card — fix the share and retry this job." % what)
+        raise GaveUp("Your library share hasn't answered in six hours. The %s is "
+                        "%s — fix the share and retry this job." % (what, where))
     _share_away[job["id"]] = (first, now + SHARE_RETRY)
     raise ShareAway()
 
@@ -3622,9 +4849,13 @@ def _transfer_backup(job, s, local_dir, cancel_ev):
     title = job.get("title") or job.get("disc_label") or "Unknown"
     base = _backup_name(job, s)
     root = _library_root("movie")
+    _wait_for_mount(job, local_dir, title, cancel_ev, what="backup")
     total = BK.tree_size(local_dir)
 
-    if use_direct(s, "movie") and local_dir.startswith(root):
+    if _in_library(local_dir, "movie"):
+        filed = _already_filed(job, local_dir, root)
+        if filed:
+            return transport, filed, local_dir
         name, warning, replace = _backup_destination(
             base, job, lambda n: os.path.exists(os.path.join(root, n)))
         db.stage_start(job["id"], "upload")
@@ -3657,7 +4888,7 @@ def _transfer_backup(job, s, local_dir, cancel_ev):
 
     _wait_for_share(job, transport, title, cancel_ev)
     name, warning, _replace = _backup_destination(
-        base, job, lambda n: transport.size(n) is not None)
+        base, job, lambda n: _taken(job, transport, n))
     if warning:
         log.warning("Job %d: %s", job["id"], warning)
         db.update_job(job["id"],
@@ -3687,6 +4918,7 @@ def _transfer_backup(job, s, local_dir, cancel_ev):
         if cancel_ev.is_set():
             raise Cancelled()
         if not r.get("ok"):
+            _share_dropped(job, transport, title, r)
             raise RipFailed("Couldn't write %s to your library: %s" % (rel, r.get("error")))
         sent += size
     db.stage_end(job["id"])
@@ -3730,6 +4962,7 @@ def _verify_backup(job, s, transport, name, local_dir):
     r = SH.verify_remote_tree(transport, name, local_dir, progress=progress, mode=mode)
     db.stage_end(job["id"])
     if not r.get("ok"):
+        _share_dropped(job, transport, job.get("title") or "A disc", r)
         raise RipFailed("The backup reached your library but didn't verify: %s"
                         % r.get("error"))
     db.update_job(job["id"], verified_mode=r.get("mode") or mode)
@@ -3799,6 +5032,9 @@ def _enqueue_cd(d, force=False, expect=None, manual=False):
         existing = db.job_for_fingerprint(fp, states=db.ACTIVE_STATES)
         if existing:
             return existing["id"], None
+
+    if not hold_disc(d["device"]):
+        return None, "There's no disc in the tray."
 
     fmt = _music_format(s)
     # As in enqueue(): a press during the TOC read must not be followed by a new job.
@@ -3985,7 +5221,7 @@ def _rip_music(job, s, cancel_ev):
         except MU.MusicFailed as e:
             raise RipFailed(str(e))
         size = BK.tree_size(album_dir)
-        plan["files"] = len(kept)
+        plan["files"], plan["read"] = len(kept), True
         db.stage_end(job["id"])
         db.update_job(job["id"], album=plan, bytes_ripped=size, bytes_total=size,
                       eta_seconds=None)
@@ -4111,6 +5347,7 @@ def _rip_music(job, s, cancel_ev):
         notes.append("%s had spots the drive couldn't read cleanly and may click there."
                      % _track_list(rough))
     size = BK.tree_size(album_dir)
+    plan["read"] = True                  # all of it that will be: see _whole
     fields = {"album": plan, "bytes_ripped": size, "bytes_total": size,
               "eta_seconds": None}
     if notes:
@@ -4181,13 +5418,17 @@ def _transfer_music(job, s, local_dir, cancel_ev):
     plan = job.get("_album") or db.album_plan(job)
     title = job.get("title") or "A CD"
     base = _music_name(job, s, plan)
+    _wait_for_mount(job, local_dir, title, cancel_ev, what="music")
     files = BK.tree_files(local_dir)
     if not files:
         raise RipFailed("Nothing was ripped off this CD.")
     total = sum(size for _, size in files)
     root = _library_root("music")
 
-    if use_direct(s, "music") and local_dir.startswith(root):
+    if _in_library(local_dir, "music"):
+        filed = _already_filed(job, local_dir, root)
+        if filed:
+            return transport, filed, local_dir
         name, warning = _music_destination(
             base, job, files, lambda n: os.path.exists(os.path.join(root, n)))
         # Recorded before the first file moves, so an interrupted filing resumes into the
@@ -4224,7 +5465,7 @@ def _transfer_music(job, s, local_dir, cancel_ev):
 
     _wait_for_share(job, transport, title, cancel_ev)
     name, warning = _music_destination(base, job, files,
-                                       lambda n: transport.size(n) is not None)
+                                       lambda n: _taken(job, transport, n))
     if warning:
         log.warning("Job %d: %s", job["id"], warning)
         db.update_job(job["id"], warning=" ".join(w for w in (
@@ -4252,6 +5493,7 @@ def _transfer_music(job, s, local_dir, cancel_ev):
         if cancel_ev.is_set():
             raise Cancelled()
         if not r.get("ok"):
+            _share_dropped(job, transport, title, r)
             raise RipFailed("Couldn't write %s to your library: %s" % (rel, r.get("error")))
         sent += size
     plan["sent"] = _merge_sent(plan.get("sent"), files)
@@ -4332,6 +5574,7 @@ def _verify_music(job, s, transport, name, local_dir):
     r = _check_music(transport, name, local_dir, plan.get("sent"), mode, progress)
     db.stage_end(job["id"])
     if not r.get("ok"):
+        _share_dropped(job, transport, job.get("title") or "A CD", r)
         raise RipFailed("The music reached your library but didn't verify: %s"
                         % r.get("error"))
     db.update_job(job["id"], verified_mode=r.get("mode") or mode)
@@ -4369,11 +5612,18 @@ def _finish_music(job, s, transport, name, local_dir, sent_from_card=False):
             what += " (%d couldn't be read)" % len(failed)
     log.info("Job %d finished: %s into %s", job["id"], what, name)
     notify.send("done", title=job.get("title") or "A CD",
-                body="%s. They're in your library at %s." % (what, transport.describe(name)))
+                body="%s. They're in your library at %s." % (what, transport.describe(name)),
+                job=_handoff(job["id"], transport, name,
+                             ["%s/%s" % (name, r["file"]) for r in rows
+                              if r.get("file") and r.get("state") != "failed"]))
 
 
 class RipFailed(Exception):
     pass
+
+
+class GaveUp(RipFailed):
+    """The end of waiting for a share, so not a reason to start waiting for it again."""
 
 
 class Cancelled(Exception):
@@ -4421,11 +5671,63 @@ def _park(job_id, why):
                   phase="Waiting to send to your library")
 
 
+def _hand_to_sender(job_id):
+    """The disc has been read and the sender has the rest -- unless it was cancelled in
+    the moment before, which a plain write here would have undone."""
+    if not db.advance_job(job_id, state="transferring", bytes_sent=0,
+                          phase="Waiting to send to your library"):
+        raise Cancelled()
+
+
+def _clear_if_cancelled(job_id, cancel_ev):
+    """The last thing a worker does with a job. cancel() leaves the files to whichever
+    worker has it, and a cancel can land after that worker last looked."""
+    if not cancel_ev.is_set():
+        return
+    try:
+        if (db.get_job(job_id) or {}).get("state") == "cancelled":
+            _share_away.pop(job_id, None)
+            _dropped.pop(job_id, None)
+            _cleanup_staging({"id": job_id})
+    except Exception:
+        log.exception("Job %d: couldn't clear up after a cancel", job_id)
+
+
+def _insist(fn, *a, **k):
+    """Make a database write that has to happen, for as long as that takes.
+
+    How a job ended is written from an exception handler, and a second exception there --
+    the card full, the database locked for a moment -- used to end the thread: the page
+    went on working and nothing was ripped again until a restart. Left unwritten, the job
+    would hold the drive for ever instead. So it is tried again until it is written or
+    the service stops.
+    """
+    while True:
+        try:
+            return fn(*a, **k)
+        except sqlite3.Error as e:
+            log.error("Couldn't record a job's state (%s); trying again.", e)
+            if _stop.wait(5):
+                return None
+
+
+def _failed(job_id, why):
+    _dropped.pop(job_id, None)
+    _insist(db.stage_end, job_id)
+    _insist(db.update_job, job_id, state="failed", phase=None,
+            finished_at=int(time.time()), error=why)
+    row = _insist(db.get_job, job_id) or {}
+    LED.announce("failed")
+    notify.send("failed", title=row.get("title") or row.get("disc_label") or "A disc",
+                body=why)
+
+
 def _run_job(job):
     s = _settings()
     job_id = job["id"]                   # `job` is rebound below; the id must not be
     cancel_ev = threading.Event()
     _cancel[job_id] = cancel_ev
+    _worker_jobs.add(job_id)
     try:
         # _loop checked may_start() before taking this job; a press and the next tick can
         # land between that check and the line above. Until _cancel is set, in_flight()
@@ -4434,12 +5736,18 @@ def _run_job(job):
         # committed to is let through: it is finished, not refused.
         if not power.may_start(job_id):
             return
-        job = _identify(job, s)
+        job = _identify(job, s, cancel_ev.is_set)
+        # Looked at before the answer is: identifying ends by writing the next state over
+        # whatever a cancel had just put there, a question about the disc included.
+        if cancel_ev.is_set():
+            raise Cancelled()
         if job is None:
             return                       # needs_input, skipped, or ejected
 
-        mode, refusal = _plan_transfer(job.get("bytes_total") or 0,
-                                       job.get("kind") or "movie")
+        need = job.get("bytes_total") or 0
+        if job.get("output") == BACKUP and s.get("backup_format") == "iso":
+            need *= 2                        # the folder and its image, for a while
+        mode, refusal = _plan_transfer(need, job.get("kind") or "movie")
         if refusal:
             raise RipFailed(refusal)
         db.update_job(job["id"], mode=mode)
@@ -4449,9 +5757,10 @@ def _run_job(job):
         # hand-off to the sender a film gets when it is staged on the card.
         if job.get("output") in (MU.MUSIC, MU.FILES):
             local_dir = _rip_music(job, s, cancel_ev)
-            if not use_direct(s, "music"):
-                db.update_job(job["id"], state="transferring", bytes_sent=0,
-                              phase="Waiting to send to your library")
+            if cancel_ev.is_set():
+                raise Cancelled()
+            if not _in_library(local_dir, "music"):
+                _hand_to_sender(job["id"])
                 LED.announce("done")
                 P.eject()
                 notify.send("ripped", title=job.get("title") or "A CD",
@@ -4471,14 +5780,15 @@ def _run_job(job):
         # moment mid-job where the tray is free.
         if job.get("kind") == "tv" and job.get("_plan"):
             base = _rip_season(job, s, cancel_ev)
-            LED.announce("done")
-            P.eject()
+            if cancel_ev.is_set():
+                raise Cancelled()
+            _give_back(job, s)
             if job["_plan"].get("hold"):
                 _hold_after_rip(job)
                 return
             # Direct mode wrote the episodes straight into the library, so there is no
             # card copy to come back to: the step is the whole job.
-            if power.at_step_boundary() and not use_direct(s, "tv"):
+            if power.at_step_boundary() and not _in_library(base, "tv"):
                 _park(job["id"], "the season is ripped")
                 return
             transport, folder, base = _transfer_season(job, s, base, cancel_ev)
@@ -4488,6 +5798,8 @@ def _run_job(job):
         backup = job.get("output") == BACKUP
         local_path = (_rip_data if job.get("output") == ISO
                       else _rip_backup if backup else _rip)(job, s, cancel_ev)
+        if cancel_ev.is_set():
+            raise Cancelled()
 
         # The disc has been read. In cache mode everything left to do happens from the
         # card, so the tray opens *now* rather than twenty minutes from now -- the user
@@ -4496,15 +5808,15 @@ def _run_job(job):
         #
         # Direct mode gets no such moment: the film is being written to the library as
         # it is read, so there is nothing to hand off and `_finish` ejects as before.
-        if not use_direct(s, job.get("kind") or "movie"):
-            db.update_job(job["id"], state="transferring", bytes_sent=0,
-                          phase="Waiting to send to your library")
-            LED.announce("done")
-            P.eject()
-            log.info("Job %d: disc read and ejected; sending in the background.",
-                     job["id"])
+        if not _in_library(local_path, job.get("kind") or "movie"):
+            _hand_to_sender(job["id"])
+            kept = _give_back(job, s)
+            log.info("Job %d: disc read%s; sending in the background.", job["id"],
+                     "" if kept else " and ejected")
             notify.send("ripped", title=job.get("title") or "A disc",
-                        body="Read and ejected. It's crossing to your library now — "
+                        body="Read. It's crossing to your library now, and the whole "
+                             "disc is being backed up next." if kept else
+                             "Read and ejected. It's crossing to your library now — "
                              "you can put the next disc in.")
             _send_wake.set()
             return
@@ -4518,41 +5830,62 @@ def _run_job(job):
         _finish(job, s, transport, name, local_path)
 
     except Deferred:
-        db.stage_end(job_id)
-        _park(job_id, "stopped between episodes")
+        _insist(db.stage_end, job_id)
+        _insist(_park, job_id, "stopped between episodes")
     except ShareAway:
-        db.stage_end(job_id)
-        _park(job_id, "the library share isn't answering")
+        # Only a rip written straight to the library gets here, and the disc has been
+        # read: it has no more business in the tray than one that was staged.
+        _insist(db.stage_end, job_id)
+        _insist(_park, job_id, "the library share isn't answering")
+        _give_back(job, s)
     except Cancelled:
         log.info("Job %d cancelled.", job_id)
-        db.stage_end(job_id)
-        db.update_job(job_id, state="cancelled", phase=None,
-                      finished_at=int(time.time()), error="Cancelled")
+        _insist(db.stage_end, job_id)
+        _insist(db.update_job, job_id, state="cancelled", phase=None,
+                finished_at=int(time.time()), error="Cancelled")
         _cleanup_staging({"id": job_id})
-    except RipFailed as e:
-        log.error("Job %d failed: %s", job_id, e)
-        db.stage_end(job_id)
-        row = db.get_job(job_id) or {}
-        db.update_job(job_id, state="failed", phase=None,
-                      finished_at=int(time.time()), error=str(e))
-        LED.announce("failed")
-        P.eject()
-        notify.send("failed",
-                    title=row.get("title") or row.get("disc_label") or "A disc",
-                    body=str(e))
     except Exception as e:
-        log.exception("Job %d hit an unexpected error", job_id)
-        db.stage_end(job_id)
-        row = db.get_job(job_id) or {}
-        db.update_job(job_id, state="failed", phase=None,
-                      finished_at=int(time.time()),
-                      error="Something went wrong: %s" % e)
-        notify.send("failed", title=row.get("title") or "A disc", body=str(e))
+        if not isinstance(e, GaveUp) and _finished_but_away(job_id):
+            log.warning("Job %d: the library share went away under it (%s).", job_id, e)
+            _insist(db.stage_end, job_id)
+            _insist(_park, job_id, "the library share has gone away")
+            _give_back(job, s)
+            return
+        if isinstance(e, RipFailed):
+            log.error("Job %d failed: %s", job_id, e)
+            why = str(e)
+        else:
+            log.exception("Job %d hit an unexpected error", job_id)
+            why = "Something went wrong: %s" % e
+        _failed(job_id, why)
+        _insist(_drop_partial, job_id)
+        # Last, and after the message has gone: the drive may be the thing that broke.
+        if isinstance(e, RipFailed):
+            P.eject()
     finally:
+        _worker_jobs.discard(job_id)
         _cancel.pop(job_id, None)
+        _clear_if_cancelled(job_id, cancel_ev)
 
 
 # ─────────────────────────────── boot recovery ───────────────────────────────
+
+def _say_what_was_left(job):
+    """A film that was whole when the power went is kept, but its disc was not finished
+    with, and nobody would know to put it back in."""
+    left = []
+    unread = [x for x in film_extras_of(job) if x.get("state") not in ("ripped", "done")]
+    if unread:
+        left.append("%d of its extras %s not read"
+                    % (len(unread), "was" if len(unread) == 1 else "were"))
+    if (_settings().get("rip_mode") == BOTH and (job.get("output") or MKV) == MKV
+            and BACKUP not in _made(job.get("fingerprint") or "")):
+        left.append("the whole disc was not backed up. Put it back in and Riparr makes "
+                    "just the backup")
+    if left:
+        _add_warning(job["id"], "The power went out after the film was read, so %s."
+                     % ", and ".join(left))
+
 
 def recover():
     """Resolve anything that was mid-flight when the power went (D4).
@@ -4563,9 +5896,17 @@ def recover():
     """
     for job in db.list_jobs(states=db.INTERRUPTIBLE, limit=50):
         local = job.get("local_path")
-        if job["state"] in ("transferring", "verifying") and local and os.path.exists(local):
+        # A film, an ISO or a backup records where it is once it is whole, so one that was
+        # still "ripping" was on its extras: it is sent, without the ones not read yet.
+        read_through = (job["state"] == "ripping" and _whole(job)
+                        and job.get("output") not in (MU.MUSIC, MU.FILES)
+                        and not season_rows(db.episode_plan(job)))
+        if ((job["state"] in ("transferring", "verifying") or read_through) and local
+                and (os.path.exists(local) or _mount_away(local))):
             log.info("Job %d was interrupted mid-transfer; the sender will pick it up.",
                      job["id"])
+            if read_through:
+                _say_what_was_left(job)
             db.update_job(job["id"], state="transferring",
                           phase="Waiting to send to your library",
                           bytes_sent=0, bytes_verified=0,
@@ -4603,8 +5944,9 @@ def resume_transfer(job_id):
     if not job:
         return False, "No such job."
     local = job.get("local_path")
-    if not local or not os.path.exists(local):
+    if not (local and _whole(job) and (os.path.exists(local) or _mount_away(local))):
         return False, "That rip is no longer on the card, so it has to be re-ripped."
+    _dropped.pop(job_id, None)
     # Straight to the sender. Routing this through the rip worker's queue would make
     # a re-send block the drive, which is exactly what early eject exists to prevent.
     db.update_job(job_id, state="transferring", phase="Waiting to send to your library",
@@ -4790,17 +6132,19 @@ def _next_startable_job():
 
 def _loop():
     while not _stop.is_set():
-        job = _next_startable_job()
-        if not job:
-            _wake.wait(5)
-            _wake.clear()
-            continue
         try:
-            _run_job(job)
-        except Exception as e:
-            log.exception("Worker error on job %s: %s", job.get("id"), e)
-            db.update_job(job["id"], state="failed", finished_at=int(time.time()),
-                          error="Something went wrong: %s" % e)
+            job = _next_startable_job()
+            if job:
+                _run_job(job)
+                continue
+        except Exception:
+            # _run_job settles its own failures, so this is the database not answering.
+            # The job is still in the queue, and this thread is the only one that rips.
+            log.exception("The rip worker hit an error; carrying on.")
+            _stop.wait(5)
+            continue
+        _wake.wait(5)
+        _wake.clear()
 
 
 def _send_loop():
@@ -4812,18 +6156,19 @@ def _send_loop():
     their next disc in hand. The rip worker hands over here the moment the tray opens.
     """
     while not _stop.is_set():
-        # Only on a double press. A single press is waiting for rips to reach the
-        # library, so the sender keeps draining the card.
-        if power.at_step_boundary():
-            _send_wake.wait(5)
-            _send_wake.clear()
+        try:
+            # Only on a double press. A single press is waiting for rips to reach the
+            # library, so the sender keeps draining the card.
+            job = None if power.at_step_boundary() else _next_to_send()
+            if job:
+                _send_one(job)
+                continue
+        except Exception:
+            log.exception("The sender hit an error; carrying on.")
+            _stop.wait(5)
             continue
-        job = _next_to_send()
-        if not job:
-            _send_wake.wait(5)
-            _send_wake.clear()
-            continue
-        _send_one(job)
+        _send_wake.wait(5)
+        _send_wake.clear()
 
 
 def _next_to_send():
@@ -4831,7 +6176,8 @@ def _next_to_send():
     time to look at them again."""
     now = time.time()
     waiting = [jid for jid, (_first, again) in _share_away.items() if again > now]
-    return db.next_sending_job(exclude=waiting)
+    # A copy of the worker's set: the other thread adds to it and takes from it.
+    return db.next_sending_job(exclude=waiting + list(_worker_jobs))
 
 
 def _send_one(job):
@@ -4840,6 +6186,7 @@ def _send_one(job):
     _cancel[job["id"]] = cancel_ev
     local = job.get("local_path")
     try:
+        _wait_for_mount(job, local, job.get("title") or "A disc", cancel_ev)
         if not local or not os.path.exists(local):
             raise RipFailed("The rip is no longer on the card, so it has to be "
                             "re-ripped.")
@@ -4867,36 +6214,37 @@ def _send_one(job):
         else:
             transport, name, local = _transfer(job, s, local, cancel_ev)
             _verify(job, s, transport, name, local)
+            _file_film_extras(job, s, transport, name, job.get("kind") or "movie", last=True)
         _finish(job, s, transport, name, local, sent_from_card=True)
     except Deferred:
-        db.stage_end(job["id"])
-        _park(job["id"], "stopped between episodes")
+        _insist(db.stage_end, job["id"])
+        _insist(_park, job["id"], "stopped between episodes")
     except ShareAway:
-        # Phase and the first-miss time are already recorded; the job stays
-        # `transferring` with `bytes_sent=0`, which is what `_next_to_send` picks up
-        # once its minute is over.
-        db.stage_end(job["id"])
+        # Back to how the sender found it -- `transferring`, nothing sent -- which is what
+        # `_next_to_send` picks up once its minute is over. The phase says why it waits.
+        _insist(db.stage_end, job["id"])
+        _insist(db.advance_job, job["id"], state="transferring", bytes_sent=0,
+                bytes_verified=0, eta_seconds=None)
     except Cancelled:
         log.info("Job %d cancelled while sending.", job["id"])
-        db.stage_end(job["id"])
-        db.update_job(job["id"], state="cancelled", phase=None,
-                      finished_at=int(time.time()), error="Cancelled")
-    except RipFailed as e:
-        log.error("Job %d failed while sending: %s", job["id"], e)
-        db.stage_end(job["id"])
-        db.update_job(job["id"], state="failed", phase=None,
-                      finished_at=int(time.time()), error=str(e))
-        LED.announce("failed")
-        notify.send("failed", title=job.get("title") or "A disc", body=str(e))
+        _insist(db.stage_end, job["id"])
+        _insist(db.update_job, job["id"], state="cancelled", phase=None,
+                finished_at=int(time.time()), error="Cancelled")
+        _cleanup_staging(job)
     except Exception as e:
-        log.exception("Job %d hit an unexpected error while sending", job["id"])
-        db.stage_end(job["id"])
-        db.update_job(job["id"], state="failed", phase=None,
-                      finished_at=int(time.time()),
-                      error="Something went wrong: %s" % e)
-        notify.send("failed", title=job.get("title") or "A disc", body=str(e))
+        if not isinstance(e, GaveUp) and _finished_but_away(job["id"]):
+            log.warning("Job %d: the library share went away under it (%s).", job["id"], e)
+            _insist(db.stage_end, job["id"])
+            _insist(_park, job["id"], "the library share has gone away")
+        elif isinstance(e, RipFailed):
+            log.error("Job %d failed while sending: %s", job["id"], e)
+            _failed(job["id"], str(e))
+        else:
+            log.exception("Job %d hit an unexpected error while sending", job["id"])
+            _failed(job["id"], "Something went wrong: %s" % e)
     finally:
         _cancel.pop(job["id"], None)
+        _clear_if_cancelled(job["id"], cancel_ev)
 
 
 def sweep_incoming():
@@ -4915,6 +6263,10 @@ def sweep_incoming():
     waiting for the disc to go back in, and never anything in flight.
     """
     removed = 0
+    # Episodes some job still has to file. A season carried on by another job leaves the
+    # episodes it had read in its own folder, and the one that took over points at them.
+    needed = [x["path"] for plan in db.open_episode_plans() for x in season_rows(plan)
+              if x.get("state") == "ripped" and x.get("path")]
     for kind in db.KINDS:
         base = os.path.join(_library_root(kind), ".riparr-incoming")
         try:
@@ -4934,7 +6286,11 @@ def sweep_incoming():
                 if any(r.get("state") == "ripped" and r.get("path")
                        and os.path.exists(r["path"]) for r in season_rows(plan)):
                     continue                 # kept for the disc going back in
+                if _whole(job) and _under(job["local_path"], os.path.join(base, name)):
+                    continue                 # a finished rip that Retry can still file
             path = os.path.join(base, name)
+            if any(_under(x, path) and os.path.exists(x) for x in needed):
+                continue
             shutil.rmtree(path, ignore_errors=True)
             if not os.path.exists(path):
                 removed += 1

@@ -24,6 +24,8 @@
 #   7. only then is /opt/riparr/current pointed at it, atomically
 #   8. apply-system.sh installs the units and helpers from the now-verified tree
 #   9. the service is restarted
+#  10. it is asked for a page until it answers. If the old version was answering and
+#      the new one never does, the old one is put back, once
 #
 # Any failure before step 7 leaves the running release untouched and removes the
 # partial one. The previous release is kept, so `riparr-update.sh --rollback` is a
@@ -47,7 +49,7 @@ HERE="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 # shellcheck source=packaging/status-lib.sh
 . "$HERE/status-lib.sh"
 STATE="$STATUS_DIR/update.state"
-REPO="${RIPARR_REPO:-jackharvest/riparr}"
+REPO="${RIPARR_REPO:-cdower/riparr}"
 BASE="${RIPARR_RELEASE_BASE:-https://github.com/$REPO/releases/download}"
 ASSET=riparr-server.tar.gz
 SUMS=SHA256SUMS.txt
@@ -55,6 +57,8 @@ BUNDLE="$ASSET.sigstore.json"
 # auto: gh, then sigstore-python, then a structural check. Or name one, for tests.
 VERIFIER="${RIPARR_UPDATE_VERIFIER:-auto}"
 REQUIRE_PROVENANCE="${RIPARR_UPDATE_REQUIRE_PROVENANCE:-0}"
+PROBE_SECONDS="${RIPARR_UPDATE_PROBE_SECONDS:-90}"
+GRACE="${RIPARR_UPDATE_GRACE_SECONDS:-2}"
 export PIP_CACHE_DIR="${RIPARR_PIP_CACHE:-/var/cache/riparr/pip}"
 
 [ "$(id -u)" = 0 ] || { echo "riparr-update.sh must run as root" >&2; exit 1; }
@@ -190,6 +194,10 @@ build_venv() {   # release dir
   "$rel/.venv/bin/pip" install --quiet --disable-pip-version-check \
       --require-hashes -r "$reqs" || return 1
   own "$rel/.venv"
+  # The service cannot write beside its own code, so without this every start compiles
+  # all of it again. Only a saving: a file that will not compile is found out on start.
+  "$rel/.venv/bin/python" -I -m compileall -q "$rel/server" >/dev/null 2>&1 || true
+  own "$rel/server"
 }
 
 # The tree is root's by now (own), so its own apply-system.sh is run: its first act
@@ -220,10 +228,71 @@ place_release() {   # tree, name
 
 restart_service() {
   [ "$RESTART" = 1 ] || return 0
-  # A moment's grace so the service can read the "done" state and finish answering
-  # the request that asked for this, before the process answering it is replaced.
-  sleep 2
+  # A moment's grace so the service can read the "restarting" state and finish
+  # answering the request that asked for this, before the process doing it is replaced.
+  sleep "$GRACE"
   systemctl restart riparr.service || true
+}
+
+# The one page that answers before anybody has signed in. Asked on this machine, unless
+# the service was told to listen on one address only.
+answering() {
+  local host="${RIPARR_HOST:-}"
+  case "$host" in ""|0.0.0.0|::) host=127.0.0.1 ;; *:*) host="[$host]" ;; esac
+  curl -fsS --noproxy '*' --max-time 5 -o /dev/null \
+    "${RIPARR_PROBE_URL:-http://$host:${RIPARR_PORT:-9797}/api/setup/state}" 2>/dev/null
+}
+
+comes_up() {   # within PROBE_SECONDS
+  local end=$((SECONDS + PROBE_SECONDS))
+  while :; do
+    answering && return 0
+    [ "$SECONDS" -lt "$end" ] || return 1
+    sleep 2
+  done
+}
+
+# A new version that installs perfectly and then does not start leaves a box with no
+# web page, and the web page is the only way most people have into it. So it has to
+# answer before the update counts as done. What was working is put back once; if that
+# does not answer either, the trouble is not the version.
+finish_update() {   # message, the target current had before, the one previous had
+  local message="$1" old="$2" older="$3" new="$VERSION_OUT"
+  if ! apply_system; then
+    fail "The new version is in place but its system parts could not be installed. See the journal for riparr-update."
+  fi
+  if [ "$RESTART" = 1 ]; then
+    say restarting 0.95 "Starting Riparr $new"
+    restart_service
+    if ! comes_up; then
+      if [ "$WAS_ANSWERING" != 1 ] || [ -z "$old" ] || [ ! -d "$ROOT/$old" ]; then
+        prune
+        fail "Riparr $new is installed but isn't answering yet. If it doesn't come back, see the journal for riparr."
+      fi
+      say restarting 0.97 "Riparr $new didn't start; going back to the version before"
+      local broken
+      broken=$(current_target)
+      flip_to "$old"
+      # Never leave the one that does not start as the version to go back to.
+      rm -f "$ROOT/previous"
+      if [ -n "$older" ] && [ "$older" != "$old" ] && [ "$older" != "$broken" ] \
+         && [ -d "$ROOT/$older" ]; then
+        ln -s "$older" "$ROOT/previous"
+      fi
+      prune
+      VERSION_OUT=$(tree_version "$ROOT/$old")
+      apply_system || echo "riparr-update: the previous version's system parts did not install cleanly" >&2
+      restart_service
+      if comes_up; then
+        fail "Riparr $new didn't start on this box, so the version before it (${VERSION_OUT:-unknown}) was put back and is running." "The journal for riparr says why."
+      fi
+      fail "Riparr $new didn't start, and neither does the version before it, which has been put back." "The journal for riparr says why."
+    fi
+  fi
+  prune
+  say "done" 1 "$message" ""
+  cleanup
+  exit 0
 }
 
 finish() {   # message
@@ -376,6 +445,10 @@ own "$tree"
 build_venv "$tree" || fail "The new version could not install what it needs, so it was not installed. Nothing was changed."
 
 # ── swap ──
+WAS_ANSWERING=0
+[ "$RESTART" = 1 ] && answering && WAS_ANSWERING=1
+was_current=$(current_target)
+was_previous=$(readlink "$ROOT/previous" 2>/dev/null || true)
 say swapping 0.8 "Switching to Riparr $VERSION_OUT"
 place_release "$tree" "$TAG"
-finish "Updated to $VERSION_OUT. Riparr is restarting."
+finish_update "Updated to $VERSION_OUT." "$was_current" "$was_previous"

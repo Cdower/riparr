@@ -41,6 +41,13 @@ rather than showing a Buy button that leads nowhere.
 > you and them. Riparr asks you to read and accept it during setup, then downloads and
 > installs it for you.
 
+**KEYDB.cfg**, on the same page, is for 4K discs. MakeMKV looks up what it needs for one
+online and usually gets it. When it can't, it reads a file called `KEYDB.cfg`, and if you
+have one of your own you can upload it here instead of copying it over SSH. Riparr checks
+that it is one, keeps it where MakeMKV looks, and uses it from the next disc on. It never
+shows it again or puts it in a backup or the diagnostics, only how many discs it covers.
+Riparr doesn't come with one and can't tell you where to find one.
+
 **makemkv.com goes down for weeks at a time**, so Riparr does not depend on it. It tries
 makemkv.com first, then Launchpad's `~heyarje/makemkv-beta` PPA, then the Internet
 Archive's capture of makemkv.com's own download URL — in that order, until one works.
@@ -137,16 +144,19 @@ row says.
 
 ## Track selection
 
-Bigger effect on file size than anything else here.
+Out of the box every track is kept. These apply to films and TV saved as MKV; a full disc
+backup is the whole disc.
 
 | Setting | Default |
 |---|---|
-| **Audio languages** | Your locale language + original |
-| **Subtitle languages** | Your locale language |
-| **Keep forced subtitles** | On — these are the subtitles for alien/foreign dialogue |
-| **Keep commentary tracks** | Off |
+| **Audio languages** | Empty — every language. List the ones you want as codes or names (`eng, fra` or `English, French`). A disc with none of them keeps all its audio, so nothing comes out silent |
+| **Subtitle languages** | Empty — every language. `none` for no subtitles |
+| **Keep forced subtitles** | On — these are the subtitles for alien/foreign dialogue. Kept in your audio languages as well as your subtitle languages |
+| **Keep commentary tracks** | On. Off leaves out the tracks the disc marks as commentary. Many discs don't mark theirs, and those stay |
 | **Minimum title length** | 120 seconds — filters menus and logo stings |
-| **Rip mode** | Main title *(default)* / All titles / **Full disc backup** — the whole disc as a `VIDEO_TS` or `BDMV` folder, menus and all. DVDs need two extra tools, which install by themselves; until they have, DVDs are ripped as MKV and the job says so |
+| **Rip mode** | Main title *(default)* / All titles / **Full disc backup** — the whole disc as a `VIDEO_TS` or `BDMV` folder, menus and all. DVDs need two extra tools, which install by themselves; until they have, DVDs are ripped as MKV and the job says so / **Main title and full disc backup** — both from one insert; the disc is read twice and ejected at the end |
+| **Save a full disc backup as** | **A folder** *(default)* / **One ISO file**, packed after the disc is out. It needs room for the disc twice over while it works |
+| **Folder for backups made alongside an MKV** | `Disc Backups`, on your films share. Kept out of the films folder so a media server doesn't list the film twice |
 | **When Riparr can't tell which title is the film** | **Use the most likely one** *(default)* / Ask me |
 | **On a disc with a 3D version** | **Rip the 2D version** *(default)* / Rip the 3D version |
 
@@ -165,8 +175,9 @@ Bigger effect on file size than anything else here.
 | Setting | Notes |
 |---|---|
 | **Look for season discs** | On. A disc with several titles of the same length is read as a season rather than a film with decoys. Turn it off if you only own films. |
-| **When Riparr isn't sure about a season** | **Rip it, and hold the filing for me** *(default)* / Never, file its best guess. Riparr never holds the drive: a disc it can read and name is ripped and filed without stopping. When something can't be worked out (no season on the label, an earlier disc of the set not ripped yet, or no internet to check the episode guide), the default still rips and ejects, and only the filing waits for you on the Queue page. A disc ripped before the one ahead of it files itself once that disc is done. Seasons on DVD are always held for you, because a DVD doesn't record its episode order. To see every plan before it rips, set TV seasons to **Show me first** under Auto Rip. |
+| **When Riparr isn't sure about a season** | **Rip it, and hold the filing for me** *(default)* / Never, file its best guess. Riparr never holds the drive: a disc it can read and name is ripped and filed without stopping. When something can't be worked out (no season on the label, an earlier disc of the set not ripped yet, or no internet to check the episode guide), the default still rips and ejects, and only the filing waits for you on the Queue page. A disc ripped before the one ahead of it files itself once that disc is done. Seasons on DVD are held for you, because a DVD doesn't record its episode order, until you have filed a disc of the set: later discs with the same label pattern (`SHOWS1D1`, then `SHOWS1D2`) take the show you chose and carry on the numbering. If TVmaze and Wikidata disagree about the show, both are offered in the Series list. To see every plan before it rips, set TV seasons to **Show me first** under Auto Rip. |
 | **Look up episode names** | On. From [TVmaze](https://www.tvmaze.com), no account needed. Off gives correctly numbered files with no names — Plex and Jellyfin match on the numbers, so they still land correctly. |
+| **TMDB API key** | Empty. Optional. With a key, episode numbers and names come from TMDB, which Jellyfin and Plex read by default, because TVmaze can count a show differently. TVmaze still finds the show. If TMDB can't answer, Riparr uses TVmaze's numbers and holds the filing for you to check. Create a key in your [TMDB account settings](https://www.themoviedb.org/settings/api). |
 | **Specials go in** | `Season 00` *(default)* / `Specials`. Both are read as season zero. Set the season to 0 on the episode plan to file a disc here. |
 
 The episode plan is a table, one row per file that will be written. Untick a row to skip
@@ -233,17 +244,45 @@ Changes take effect within the minute. Nothing needs restarting.
 
 ## Handoff
 
-For sending finished rips somewhere else — a transcoder, an automation.
+**Riparr does not transcode.** This class of board would take days and the result would be
+poor. Hand off to a real machine, in whichever of these ways suits it.
 
-| Setting | Notes |
+**A watched folder.** Under **Settings → Library**, set the folder films or shows go to (or
+add a second share and send them there) to one that Tdarr, Unmanic or FileFlows watches.
+Riparr writes in a hidden `.riparr-incoming` folder at the top of the share and moves the
+finished file across, so the watcher never sees half a film. The transcoder puts its result
+in your real library. A disc still counts as ripped after the file has moved on.
+
+**The webhook.** Under **Settings → Connect → Webhook**. When a rip finishes, Riparr POSTs:
+
+```json
+{"event": "done", "title": "Arthur Christmas",
+ "body": "Ripped and verified. It's in your library at //nas/Media/Movies/…",
+ "hostname": "riparr",
+ "job": {"id": 12, "type": "movie", "title": "Arthur Christmas", "year": 2011,
+         "season": null, "disc": "bluray", "disc_label": "ARTHUR_CHRISTMAS",
+         "share": "//nas/Media",
+         "path": "Movies/Arthur Christmas (2011)/Arthur Christmas (2011).mkv",
+         "files": ["Movies/Arthur Christmas (2011)/Arthur Christmas (2011).mkv"]}}
+```
+
+| Field | |
 |---|---|
-| **Watch folder mode** | Write to a staging path instead, for Tdarr / Unmanic to pick up |
+| `type` | `movie`, `tv`, `music`, `backup` (a whole disc), `iso` (a data disc), or `files` (music copied off a data CD) |
+| `share`, `path` | The share, and where in it. Put your own mount point in front of `path`. For a season, an album or a backup it is the folder |
+| `files` | Every episode, extra or track that was written. Empty for a backup or copied files: use `path` |
+| `disc` | `dvd`, `bluray`, `uhd` or `cd` |
 
-The completion webhook moved to **Notifications** below, where the rest of the ways
-Riparr can reach you now live.
+The listener is yours: an n8n flow, a Home Assistant automation, or a few lines of script
+that check `event` is `done` and start `HandBrakeCLI` on each of `files`. **Save and send a
+test** sends the same shape with `event` set to `test`.
 
-**Riparr does not transcode.** This class of board would take days and the result would be poor.
-Hand off to a real machine.
+**MQTT.** `job/state` turns `done` and `job/attributes` then has the `path`. See
+[MQTT](#mqtt).
+
+**There's no "run this command" box, on purpose.** It would let anyone who gets into the
+web page run anything on the box, next to your NAS password. A webhook does the same job
+and runs on the machine that's doing the encoding.
 
 ## Notifications
 
@@ -264,7 +303,7 @@ you can see which account you wired it to without opening it.
 | **ntfy** | Least work by far: pick an unguessable topic, install the app, subscribe. No account, no signup |
 | **Discord** | A webhook URL, plus your own user ID if you want it to ping you — see below |
 | **Email** | SMTP. The most configuration, and works everywhere. Almost certainly needs an *app password*, not your normal one |
-| **Webhook** | POSTs JSON — event, title, body, hostname — for Home Assistant, n8n, anything |
+| **Webhook** | POSTs JSON — event, title, body, hostname, and the files a finished rip made — for Home Assistant, n8n, anything. The fields are under [Handoff](#handoff) |
 
 Each has a **Save and send a test** button, which saves what is on screen before it
 sends, so you are testing what you just typed.
@@ -302,6 +341,77 @@ settings.
 **Ping me for** is deliberately not the same list as **Tell me when**. Everything you
 enable above still posts to the channel; only these light up your phone. *A rip
 finished* is off by default because it is good news, and good news can wait.
+
+## MQTT
+
+*Settings → Connect → MQTT*
+
+Notifications tell you something happened. MQTT says what the box is doing, all the
+time, to a broker — so Home Assistant, Node-RED or a script of your own can decide what
+that is worth: a phone notification when the tray opens, a light while a disc is being
+read, a dashboard tile with the progress.
+
+| Setting | Notes |
+|---|---|
+| **Publish to an MQTT broker** | Off by default. Nothing is sent until this is on and a broker is named |
+| **Broker**, **Port** | A name or IP address. 1883 normally, 8883 with TLS |
+| **Username**, **Password** | Only if your broker asks for them. The password is left out of backups and exports, and is entered again after a restore |
+| **Use TLS** | Encrypts the connection. **Accept a self-signed certificate** is for a broker with a certificate of its own making — still encrypted, but its identity is not checked |
+| **Base topic** | Everything is published beneath it. Empty means `riparr/<hostname>`. With more than one box on a broker, give each its own |
+| **Home Assistant discovery** | On by default. The box appears in Home Assistant by itself as one device. Turning it off removes the entities again |
+| **Discovery prefix** | `homeassistant`, unless you changed it in Home Assistant |
+| **Show "done" for (seconds)** | How long `job/state` reads `done` after a rip finishes, before it goes back to `idle`. 600 by default. A new disc ends it sooner; 0 skips `done` |
+
+**Save and test the connection** saves what is on screen, connects once and tells you
+what the broker said — a wrong password and a wrong port give different answers. The
+badge beside the heading says whether the box is connected right now. A broker that
+goes away is retried by itself.
+
+### What is published
+
+Every value has its own topic, and all of them are retained: a client sees the current
+state the moment it subscribes. A value with nothing to report is the word `None`.
+
+| Topic | Value |
+|---|---|
+| `availability` | `online`, or `offline` — also if the box loses power |
+| `job/state` | `idle`, `queued`, `identifying`, `ripping`, `transferring`, `verifying`, `needs_input`, `done`, `failed` |
+| `job/title` | What is being ripped |
+| `job/progress` | 0–100, through the current stage. 0 when idle, 100 when done |
+| `job/attributes` | JSON: the job's id, kind, phase, time remaining and error, where it landed once it's `done`, and how many earlier rips are still uploading |
+| `autorip/state` | `ON` or `OFF` |
+| `drive/detected`, `drive/disc_present` | `ON` or `OFF` |
+| `drive/disc_type` | `dvd`, `bluray`, `uhd` or `cd` |
+| `drive/attributes` | JSON: the drive's vendor and model, the tray's state, the disc's label |
+| `system/health` | `ok`, `warning` or `error` — the Health table on System → Status. `system/attributes` lists the problems |
+| `system/cpu_temperature` | °C |
+| `storage/free`, `storage/total` | GiB on the card |
+| `library/state` | `ready`, `error` or `not_configured`. `library/attributes` says which share and what is wrong |
+| `library/free` | GiB free on the share, when it is mounted |
+| `network/connected`, `network/ssid`, `network/signal`, `network/ip` | The Wi-Fi link |
+| `update/available` | `ON` when a newer Riparr is published. `update/state` carries both version numbers |
+
+`done` stays on `job/state` for the time set above, then gives way to `idle`. `failed`
+stays until the next disc goes in, so an automation that looks
+a minute late still sees it. The job in the drive is the one reported; a rip that has
+given its disc back and is still uploading is reported once the drive is free.
+
+### What it listens for
+
+| Topic | Send | Does |
+|---|---|---|
+| `autorip/set` | `ON` or `OFF` | The Auto Rip switch. `ON` is refused, exactly as on the page, while Auto Rip's checklist has a red row |
+| `drive/eject` | anything | Opens the tray — unless a rip is using the disc — or, when the tray is already open, closes it, like the page's **Eject** |
+
+Anybody who may publish to your broker can send these. Retained messages are ignored,
+so a command left behind on the broker is not obeyed again on every reconnect.
+
+### In Home Assistant
+
+With discovery on there is nothing to configure: a **Riparr** device appears under
+*Settings → Devices & services → MQTT* with a sensor for each topic above, an **Auto
+Rip** switch, an **Eject disc** button and an update entity. An automation for "the
+disc is out, put the next one in" is a trigger on the **Disc** sensor turning off.
 
 ## History
 
@@ -387,8 +497,7 @@ the password itself is never written down.
 
 | Setting | Notes |
 |---|---|
-| **Export settings** | Downloads a JSON file. **Do this once you're set up.** Rebuilding a card becomes a 30-second job. |
-| **Import settings** | Restore from that file |
+| **Backups** | Under **System → Backup**: make one, download it, upload it again, restore it. **Do this once you're set up.** Rebuilding a card becomes a 30-second job. Passwords, tokens, webhook addresses and Wi-Fi keys are left out; restoring says which to enter again |
 | **Change password** | Web interface login. Forgotten it? Put an empty file called `riparr-reset` on the card's boot partition — no re-flash, and nothing else is lost |
 | **Update** | Check now, and install. See [Updates](#updates) below |
 | **Logs** | Download a log bundle for bug reports |
@@ -418,7 +527,7 @@ change: `sudo systemctl restart riparr riparr-netwatch`.
 | `RIPARR_COOKIE_SECURE` | `0` | `1` marks the sign-in cookies `Secure`. Only behind HTTPS -- over plain HTTP the browser would never send them back |
 | `RIPARR_MAX_BODY_BYTES` | `67108864` | The largest request body the service reads (backup uploads, settings imports) |
 | `RIPARR_UPDATE_REQUIRE_PROVENANCE` | `0` | `1` makes the updater refuse a release whose build attestation it cannot fully verify (needs `gh` or sigstore-python on the box) |
-| `RIPARR_REPO` | `jackharvest/riparr` | Where updates come from. Changing it changes who you trust with root on this box |
+| `RIPARR_REPO` | `cdower/riparr` | Where updates come from. Changing it changes who you trust with root on this box |
 | `RIPARR_LED_SPI` | `/dev/spidev1.0` | The SPI device the status LED is on |
 
 ### Updates

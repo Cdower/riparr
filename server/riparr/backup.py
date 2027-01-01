@@ -72,7 +72,12 @@ def _libdvdcss():
     out, and the settings page asks on every render."""
     now = time.time()
     if now - _lib_cache["at"] > 60 or _lib_cache["found"] is None:
-        _lib_cache["found"] = bool(ctypes.util.find_library("dvdcss"))
+        # In the container it is in a directory of the service's own, which the loader
+        # searches first and ldconfig is never told about (docker/entrypoint.sh).
+        own = [d for d in os.environ.get("LD_LIBRARY_PATH", "").split(":") if d]
+        _lib_cache["found"] = (
+            any(os.path.isfile(os.path.join(d, "libdvdcss.so.2")) for d in own)
+            or bool(ctypes.util.find_library("dvdcss")))
         _lib_cache["at"] = now
     return _lib_cache["found"]
 
@@ -85,6 +90,85 @@ def dvd_tools():
     has_tool = bool(shutil.which("dvdbackup"))
     has_lib = _libdvdcss()
     return {"dvdbackup": has_tool, "libdvdcss": has_lib, "ready": has_tool and has_lib}
+
+
+def iso_tool():
+    """genisoimage, which packs a disc folder into one image. None when not installed.
+
+    It writes the UDF a disc player expects beside ISO 9660, and it is the one tool in
+    Debian that does both and takes files over 4 GB -- xorriso has no UDF at all.
+    """
+    if P.MOCK:
+        return "genisoimage" if os.environ.get("RIPARR_MOCK_ISO", "1") == "1" else None
+    return shutil.which("genisoimage") or shutil.which("mkisofs")
+
+
+def iso_label(label):
+    """A volume label ISO 9660 will take: 32 characters, A-Z 0-9 _."""
+    return (re.sub(r"[^A-Z0-9_]+", "_", (label or "").upper()).strip("_") or "DISC")[:32]
+
+
+def iso_command(folder, out, family, label):
+    """The command that packs `folder` (VIDEO_TS or BDMV at its root) into `out`.
+
+    -dvd-video lays a DVD's files out the way a DVD player needs them. A Blu-ray's film
+    is one 20-40 GB file, which ISO 9660 cannot describe: -allow-limited-size gives it
+    its true size in the UDF half, the half anything that plays a Blu-ray reads.
+    """
+    base = [iso_tool() or "genisoimage", "-quiet", "-V", iso_label(label), "-o", out]
+    if family == "dvd":
+        return base + ["-dvd-video", "-udf", folder]
+    return base + ["-udf", "-iso-level", "3", "-allow-limited-size", folder]
+
+
+def make_iso(folder, out, family, label, cancel_ev, on_progress=None, log=None):
+    """Pack a finished backup folder into one image. Returns its size."""
+    os.makedirs(os.path.dirname(out), exist_ok=True)
+    total = tree_size(folder)
+    if P.MOCK:
+        with open(out, "wb") as f:
+            for rel, _ in tree_files(folder):
+                with open(os.path.join(folder, *rel.split("/")), "rb") as src:
+                    shutil.copyfileobj(src, f)
+        return os.path.getsize(out)
+    cmd = iso_command(folder, out, family, label)
+    if log:
+        log.info("Making the disc image: %s", " ".join(cmd))
+    logpath = out + ".log"
+    started = time.time()
+    with open(logpath, "w") as err:
+        proc = subprocess.Popen(cmd, stdout=err, stderr=subprocess.STDOUT,
+                                stdin=subprocess.DEVNULL)
+    try:
+        while proc.poll() is None:
+            if cancel_ev.is_set():
+                raise BackupCancelled()
+            time.sleep(POLL)
+            try:
+                done = os.path.getsize(out)
+            except OSError:
+                done = 0
+            if on_progress:
+                frac = min(0.99, done / total) if total else 0
+                el = time.time() - started
+                on_progress(done, int(el / frac - el) if frac > 0.02 else None)
+    finally:
+        P.stop_process(proc)
+    text = _read(logpath)
+    try:
+        os.remove(logpath)
+    except OSError:
+        pass
+    size = os.path.getsize(out) if os.path.exists(out) else 0
+    # Everything in the folder is in the image, so an image smaller than the folder is
+    # not one, whatever the exit status says.
+    if proc.returncode != 0 or size < total:
+        raise BackupFailed("The disc image couldn't be made: %s"
+                           % ((text.strip().splitlines() or ["it came out %d of %d bytes"
+                                                             % (size, total)])[-1]))
+    if log:
+        log.info("Disc image made in %ds: %s", int(time.time() - started), out)
+    return size
 
 
 def can_backup(family):
@@ -128,7 +212,7 @@ def status():
     """Everything the settings page shows about DVD backups."""
     t = dvd_tools()
     st = _read_state() or {}
-    return {"ready": t["ready"], "dvdbackup": t["dvdbackup"],
+    return {"ready": t["ready"], "dvdbackup": t["dvdbackup"], "iso": bool(iso_tool()),
             "libdvdcss": t["libdvdcss"], "installing": installing(),
             "phase": st.get("phase"), "message": st.get("message"),
             "detail": st.get("detail"),
@@ -140,7 +224,7 @@ def request_install():
     every other privileged action: the request carries nothing the root side reads."""
     if P.MOCK:
         return {"ok": True, "message": "Off-hardware: nothing to install."}
-    if dvd_tools()["ready"]:
+    if dvd_tools()["ready"] and iso_tool():
         return {"ok": True, "message": "Already installed."}
     if installing():
         return {"ok": True, "message": "Already installing."}
@@ -173,7 +257,7 @@ def start():
     def later():
         time.sleep(90)
         try:
-            if dvd_tools()["ready"] or _read_state() is not None:
+            if (dvd_tools()["ready"] and iso_tool()) or _read_state() is not None:
                 return
             if bridge_available():
                 request_install()
@@ -192,6 +276,8 @@ def tree_files(root):
     for d, _dirs, files in os.walk(root):
         for f in files:
             p = os.path.join(d, f)
+            if os.path.islink(p):
+                continue           # never follow a link a disc carried off the disc
             try:
                 size = os.path.getsize(p)
             except OSError:
@@ -249,6 +335,11 @@ _PRGC = re.compile(r'^PRGC:\d+,\d+,"(.*)"')
 _MSG = re.compile(r'^MSG:\d+,\d+,\d+,"(.*?)"')
 
 
+# Neither a byte nor a word in this long is a drive that has wedged, not a slow disc:
+# decrypting is quiet for minutes, and a bad patch for a few more.
+STALL_SECONDS = 30 * 60
+
+
 def run(family, device, dest, cancel_ev, total_bytes=0, on_progress=None,
         on_first_byte=None, log=None):
     """Back the disc up into `<dest>/disc`. Returns (folder, warning or None).
@@ -274,17 +365,20 @@ def run(family, device, dest, cancel_ev, total_bytes=0, on_progress=None,
         proc = subprocess.Popen(cmd, stdout=out, stderr=subprocess.STDOUT,
                                 stdin=subprocess.DEVNULL)
     started, first_at = time.time(), None
+    life, alive_at = None, time.monotonic()
     try:
         while proc.poll() is None:
             if cancel_ev.is_set():
-                proc.terminate()
-                try:
-                    proc.wait(timeout=15)
-                except subprocess.TimeoutExpired:
-                    proc.kill()
                 raise BackupCancelled()
             time.sleep(POLL)
             done = tree_size(folder) if os.path.isdir(folder) else 0
+            # Anything written, to the folder or to the tool's own log, is a sign of life.
+            sign = (done, os.path.getsize(logpath))
+            if sign != life:
+                life, alive_at = sign, time.monotonic()
+            elif time.monotonic() - alive_at > STALL_SECONDS:
+                raise BackupFailed("The drive stopped answering partway through this disc. "
+                                   "Clean the disc and try again.")
             if done and first_at is None:
                 first_at = time.time()
                 if on_first_byte:
@@ -298,8 +392,7 @@ def run(family, device, dest, cancel_ev, total_bytes=0, on_progress=None,
                     eta = int(w / frac - w)
                 on_progress(shown, eta, _last_operation(logpath, family))
     finally:
-        if proc.poll() is None:
-            proc.kill()
+        P.stop_process(proc)
     rc = proc.returncode
     text = _read(logpath)
 
@@ -311,6 +404,15 @@ def run(family, device, dest, cancel_ev, total_bytes=0, on_progress=None,
         # after skipping blocks it was told to skip). Only the proof file counts for it.
         raise BackupFailed(_failure(family, rc, text))
     warning = None
+    if family != "dvd":
+        lost, hashes = makemkv_losses(text)
+        if lost:
+            raise BackupFailed(_lost_message(lost, text))
+        if hashes:
+            warning = ("%d file%s on this disc didn't match the disc's own checksums. "
+                       "That can be a mark on the disc, or a disc that was pressed that "
+                       "way. Check that the film plays through."
+                       % (hashes, "" if hashes == 1 else "s"))
     if family == "dvd":
         skipped = len(re.findall(r"(?im)^.*(?:skipp|read error|unable to read).*$", text))
         if skipped:
@@ -321,6 +423,46 @@ def run(family, device, dest, cancel_ev, total_bytes=0, on_progress=None,
     if log:
         log.info("Backup finished in %ds: %s", int(time.time() - started), folder)
     return folder, warning
+
+
+_MSG_CODE = re.compile(r'^MSG:(\d+),\d+,\d+,"(.*?)","')
+_LOST = re.compile(r"Failed to save title (\S+) to file")
+_HASHES = re.compile(r"(\d+) files? failed hash check")
+
+
+def makemkv_losses(text):
+    """(files a MakeMKV backup gave up on, files that failed their hash check).
+
+    MakeMKV's exit status is 0 either way. Found on a real Blu-ray: the library stalled
+    nine gigabytes into the film, MakeMKV deleted that file, carried on with the other
+    three hundred, said "Backup done but 1 files failed hash check" and exited 0. The
+    folder had its index.bdmv, so it passed as a finished backup -- without the film.
+    """
+    lost, hashes = [], 0
+    for line in (text or "").splitlines():
+        m = _MSG_CODE.match(line.strip())
+        if not m:
+            continue
+        code, msg = m.groups()
+        if code == "5003":
+            f = _LOST.search(msg)
+            name = f.group(1) if f else msg
+            if name not in lost:
+                lost.append(name)
+        elif code == "5079":
+            h = _HASHES.search(msg)
+            hashes = max(hashes, int(h.group(1)) if h else 1)
+    return lost, hashes
+
+
+def _lost_message(lost, text):
+    names = ", ".join(os.path.basename(n) for n in lost[:3]) + (
+        " and %d more" % (len(lost) - 3) if len(lost) > 3 else "")
+    if re.search(r"occurred while writing data", text or ""):
+        return ("%s couldn't be written: the library (or the card) stopped accepting "
+                "data partway through. Put the disc back in to try again." % names)
+    return ("%s couldn't be read. If the disc is dirty or scratched, clean it and put "
+            "it back in." % names)
 
 
 def _read(path):

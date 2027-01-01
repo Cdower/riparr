@@ -8,15 +8,25 @@ checks GitHub for a release and asks for it by tag; the root side
 running version is never touched until the new one is in place and checked.
 """
 import json
+import os
 import re
 import time
 import urllib.error
 import urllib.request
 
 from . import __version__
-from . import platform as P
+from . import container as CT, platform as P
 
-REPO = "jackharvest/riparr"
+
+def _repo():
+    """Where updates come from: RIPARR_REPO, or this fork. packaging/riparr-update.sh
+    has the same default and the same rule, and is the one that installs anything."""
+    want = os.environ.get("RIPARR_REPO") or DEFAULT_REPO
+    return want if re.fullmatch(r"[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+", want) else DEFAULT_REPO
+
+
+DEFAULT_REPO = "cdower/riparr"
+REPO = _repo()
 GITHUB_API = "https://api.github.com"
 
 
@@ -24,8 +34,21 @@ def current_version():
     return __version__
 
 
+# The last check that got an answer. MQTT publishes "is there an update" every thirty
+# seconds, and that must be a look at this rather than thirty-second calls to GitHub.
+last_result = None
+
+
 def check(repo=REPO, timeout=8):
     """Never raises. A box with no internet still has to run."""
+    global last_result
+    r = _check(repo, timeout)
+    if r.get("status") in ("update", "current"):
+        last_result = r
+    return r
+
+
+def _check(repo, timeout):
     url = "%s/repos/%s/releases/latest" % (GITHUB_API, repo)
     req = urllib.request.Request(url, headers={
         "Accept": "application/vnd.github+json",
@@ -65,9 +88,10 @@ def check(repo=REPO, timeout=8):
         "published": data.get("published_at"),
         "url": data.get("html_url"),
         "asset": payload,
-        "can_install": bool(payload) and P.IS_APPLIANCE,
-        "message": ("Version %s is available." % latest) if _newer(latest, __version__)
-                   else "Riparr is up to date.",
+        "can_install": bool(payload) and P.IS_APPLIANCE and not P.IS_CONTAINER,
+        "message": ("Version %s is available.%s"
+                    % (latest, " " + CT.UPDATE if P.IS_CONTAINER else ""))
+                   if _newer(latest, __version__) else "Riparr is up to date.",
     }
 
 
@@ -113,6 +137,9 @@ def install(repo=REPO):
         return {"ok": False,
                 "message": "Updates install on the appliance only. "
                            "This process is running in development mode."}
+    if P.IS_CONTAINER:
+        return {"ok": False, "message": "Riparr is running in a container and can't "
+                                        "update itself. " + CT.UPDATE}
     info = check(repo)
     if info["status"] != "update":
         return {"ok": False, "message": info.get("message", "Nothing to install.")}

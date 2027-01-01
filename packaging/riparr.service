@@ -48,8 +48,13 @@ EnvironmentFile=-/boot/firmware/riparr.conf
 EnvironmentFile=-/boot/riparr.conf
 EnvironmentFile=-/etc/default/riparr
 
+# A password-reset file on the boot partition, consumed by root because the service
+# cannot write there. '+' runs it outside the sandbox below; '-' so it can never be the
+# reason the service does not start.
+ExecStartPre=-+/usr/bin/python3 -I /usr/local/lib/riparr/password-reset.py
 ExecStart=/opt/riparr/current/.venv/bin/python -m uvicorn riparr.main:app \
-          --host ${RIPARR_HOST} --port ${RIPARR_PORT}
+          --host ${RIPARR_HOST} --port ${RIPARR_PORT} \
+          --no-access-log --timeout-graceful-shutdown 4
 
 # The cable gets pulled and discs misbehave; staying up is the whole job (D4).
 Restart=always

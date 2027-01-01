@@ -133,8 +133,9 @@ db.job_counts = counts
 print("a NAS that stopped answering")
 release, stuck = threading.Event(), []
 status = P.library_status
-P.library_status = lambda: stuck.append(1) or release.wait(30) and status()
-MET.LIBRARY_WAIT = 0.5
+P.library_status = lambda s=None: stuck.append(1) or release.wait(30) and status()
+P.LIBRARY_WAIT, P.LIBRARY_FRESH = 0.5, 0
+P.library_probe_forget()
 t0 = time.monotonic()
 m = scrape()
 first = time.monotonic() - t0
@@ -146,11 +147,18 @@ check("and says the library is not available", m["riparr_library_available"], 0)
 check("with everything else still there", m["riparr_staging_free_bytes"] > 0, True)
 check("one stuck thread, however many scrapes", len(stuck), 1)
 release.set()
-MET._probe[0].join(5)
+[p[0].join(5) for p in P._library_probes.values()]
 P.library_status = status
-MET.LIBRARY_WAIT = 5
+P.LIBRARY_WAIT = 5
 check("it recovers when the NAS does", scrape()["riparr_library_available"], 1)
-P.library_status = lambda: time.sleep(1.5) or status()
+P.LIBRARY_FRESH = 60
+P.library_status = lambda s=None: stuck.append(1) or status()
+P._library_probes.clear()
+del stuck[:]
+P.library_probe(); P.library_probe(); scrape()
+check("one answer serves everybody who asks within a few seconds", len(stuck), 1)
+P.LIBRARY_FRESH = 0
+P.library_status = lambda s=None: time.sleep(1.5) or status()
 check("a NAS that is only slow is not called unavailable",
       scrape()["riparr_library_available"], 1)
 P.library_status = status

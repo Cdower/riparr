@@ -47,6 +47,21 @@ export RIPARR_INSTALL_DIR="$ROOT" RIPARR_LIB_DIR="$LIB" RIPARR_STATUS_DIR="$STAT
        RIPARR_PIP_CACHE="$T/pip-cache"
 mkdir -p "$T/run"
 
+# The service. `curl` is the real one for the downloads; what it says about the page the
+# helper asks for is "yes" unless current is a release marked as one that does not start.
+REAL_CURL=$(command -v curl)
+cat > "$BIN/curl" <<CURL
+#!/bin/bash
+case "\$*" in
+  *api/setup/state*) [ -e "$T/service-down" ] && exit 7
+                     grep -q BROKEN "$ROOT/current/server/riparr/main.py" 2>/dev/null && exit 7
+                     exit 0 ;;
+esac
+exec "$REAL_CURL" "\$@"
+CURL
+chmod +x "$BIN/curl"
+export RIPARR_UPDATE_PROBE_SECONDS=1 RIPARR_UPDATE_GRACE_SECONDS=0
+
 UPDATE="$HERE/riparr-update.sh"
 
 # A release: an archive shaped like riparr-server.tar.gz (one top-level riparr/) and
@@ -151,6 +166,44 @@ echo "a release that is already installed is not re-fetched"
 check "exit 0" "$?" "0"
 check "state says it is already current" "$(state message | grep -c 'already')" "1"
 check "the service was not restarted" "$(grep -c 'restart' "$CALLS")" "0"
+
+echo "a new version that never answers is taken back out"
+make_release v1.3.0 BROKEN
+: > "$CALLS"
+"$UPDATE" --tag v1.3.0 >/dev/null 2>&1
+check "exit is non-zero" "$([ "$?" != 0 ] && echo nonzero)" "nonzero"
+check "the version that worked is current again" "$(marker)" "THREE"
+check "state says error" "$(state phase)" "error"
+check "and which version is running" "$(state version)" "1.2.0"
+check "the broken one is not what rollback would go to" "$(readlink "$ROOT/previous")" "releases/v1.1.0"
+check "nor is it kept" "$(ls "$ROOT/releases" | tr '\n' ' ')" "v1.1.0 v1.2.0 "
+check "the service was restarted into each" "$(grep -c '^systemctl restart riparr.service' "$CALLS")" "2"
+
+ln -sfn releases/v1.3.0 "$ROOT/previous"; cp -r "$ROOT/releases/v1.1.0" "$ROOT/releases/v1.3.0"
+"$UPDATE" --tag v1.3.0 >/dev/null 2>&1
+check "not even when that is where previous already pointed" "$(readlink "$ROOT/previous" || echo none)" "none"
+
+echo "the files install.sh places are enough to run it"
+mkdir -p "$T/lib2"
+for f in $(sed -n 's|.*"$SRC/packaging/\([a-z-]*\.sh\)" /usr/local/lib/riparr/.*|\1|p' "$HERE/../tools/install.sh"); do
+  install -m 0755 "$HERE/$f" "$T/lib2/$f"
+done
+RIPARR_INSTALL_DIR="$T/opt2" "$T/lib2/riparr-update.sh" --tag nonsense >/dev/null 2>&1
+check "it gets as far as reading its arguments" "$?" "2"
+
+echo "a service that was already down is not a reason to go back"
+touch "$T/service-down"
+make_release v1.3.1 FIXED
+"$UPDATE" --tag v1.3.1 >/dev/null 2>&1
+check "exit is non-zero" "$([ "$?" != 0 ] && echo nonzero)" "nonzero"
+check "the new version stays" "$(marker)" "FIXED"
+rm -f "$T/service-down"
+"$UPDATE" --rollback >/dev/null 2>&1
+check "and can be rolled back by hand" "$(marker)" "THREE"
+rm -rf "$ROOT/releases/v1.3.1" "$ROOT/previous"
+make_release v1.1.0 TWO
+"$UPDATE" --tag v1.1.0 >/dev/null 2>&1
+"$UPDATE" --rollback >/dev/null 2>&1
 
 echo "rollback swaps current and previous"
 "$UPDATE" --rollback >/dev/null 2>&1

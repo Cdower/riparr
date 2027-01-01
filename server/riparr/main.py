@@ -2,6 +2,9 @@
 The Riparr service. API-first: the web UI is just the first client of this API (D2),
 which is what makes Homepage widgets and multi-unit setups nearly free later.
 """
+import asyncio
+import contextlib
+import ipaddress
 import json
 import os
 import threading
@@ -9,6 +12,7 @@ import time
 
 from fastapi import (Body, FastAPI, File, HTTPException, Request, Response, Depends,
                      UploadFile)
+from fastapi.concurrency import run_in_threadpool
 from fastapi.responses import FileResponse, JSONResponse
 from fastapi.staticfiles import StaticFiles
 from typing import Any, Dict, List
@@ -16,11 +20,12 @@ from typing import Any, Dict, List
 from pydantic import BaseModel
 from itsdangerous import URLSafeTimedSerializer, BadSignature
 
-from . import (__version__, artwork as ART, backup as BK, db, drives as DRV, led as LED,
-               music as MU,
-               makemkv as MK, metrics as MET,
+from . import (__version__, artwork as ART, backup as BK, container as CT, db, drives as DRV,
+               keydb as KEYDB, led as LED, music as MU,
+               makemkv as MK, metrics as MET, mqtt as MQ,
                notify as NT, platform as P, power as PWR, profiling as PROF, rip as RIP, shares as SH, system as SY,
                tv as TV, updater, web as WEB)
+from . import diagnostics as DIAG
 
 STATIC = os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "static")
 COOKIE = "riparr_session"
@@ -89,11 +94,36 @@ def _secret():
     global _SECRET
     if _SECRET:
         return _SECRET
-    s = db.get("session_secret")
-    if not s:
-        s = db.set("session_secret", os.urandom(32).hex())
-    _SECRET = s
-    return s
+    try:
+        with open(_key_file()) as f:
+            key = f.read().strip()
+    except FileNotFoundError:
+        key = ""
+    if not key:
+        key = _new_key()
+    # The setting is the half an older version knows. Kept in the mix so that a password
+    # changed while the box was rolled back to one still signs everybody out.
+    _SECRET = key + (db.get("session_secret") or db.set("session_secret",
+                                                        os.urandom(32).hex()))
+    return _SECRET
+
+
+def _key_file():
+    """Beside the database rather than in it. Backups used to carry the whole key, and
+    those made by an older version, before this one or after a rollback, still carry the
+    half that is a setting."""
+    return db.DB_PATH + ".key"
+
+
+def _new_key():
+    key, path = os.urandom(32).hex(), _key_file()
+    tmp = path + ".new"
+    with open(os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600), "w") as f:
+        f.write(key)
+        f.flush()
+        os.fsync(f.fileno())
+    os.replace(tmp, path)
+    return key
 
 
 def _rotate_secret():
@@ -102,7 +132,7 @@ def _rotate_secret():
     stateless (nothing to delete), so revocation is done by changing the key they were
     signed under."""
     global _SECRET, _GATE_SERIALIZER
-    _SECRET = db.set("session_secret", os.urandom(32).hex())
+    _SECRET = _new_key() + db.set("session_secret", os.urandom(32).hex())
     _GATE_SERIALIZER = None
     return _SECRET
 
@@ -110,6 +140,14 @@ def _rotate_secret():
 # ─────────────────────────────── password recovery ───────────────────────────────
 
 RESET_FILENAMES = ("riparr-reset", "riparr-reset.txt")
+
+
+# Left by packaging/password-reset.py, which runs as root before the service starts. The
+# boot partition is read-only to the service, so on a box it is root that consumes the
+# file there. It proves no more than the service already could: anything able to write
+# here could already write the database.
+RESET_HANDED_OVER = os.path.join(os.environ.get("RIPARR_RUN_DIR", "/run/riparr"),
+                                 "password-reset")
 
 
 def _check_password_reset():
@@ -125,10 +163,8 @@ def _check_password_reset():
     deleted as it is honoured, so a card that is put back keeps working normally.
     """
     d = P.boot_dir()
-    if not d:
-        return
-    for name in RESET_FILENAMES:
-        path = os.path.join(d, name)
+    paths = [RESET_HANDED_OVER] + [os.path.join(d, n) for n in RESET_FILENAMES if d]
+    for path in paths:
         if not os.path.exists(path):
             continue
         try:
@@ -137,6 +173,9 @@ def _check_password_reset():
             SY.component("Setup").error("Found %s but couldn't remove it: %s", path, e)
             return
         db.clear_users()
+        # Cookies name a user, not a password: without this, one signed before the reset
+        # would be good again as soon as the new account took the old name.
+        _rotate_secret()
         db.set("setup_complete", False)
         SY.component("Setup").warning(
             "Password reset requested from %s. The account has been cleared; the next "
@@ -154,6 +193,8 @@ def _startup():
     RIP.start()
     BK.start()
     MU.start()
+    MQ.start(autorip_state=_autorip_state, set_autorip=_set_autorip,
+             capacity=_capacity)
     LED.start()
     PWR.start()
     PROF.start()
@@ -220,6 +261,16 @@ _LOGIN_LOCK = threading.Lock()
 _login_fails = 0            # consecutive failures across the box; reset on any success
 _LOGIN_DELAY_CAP = 5.0      # seconds; the longest anyone ever waits
 _LOGIN_ALERT_AT = 5         # failures before it becomes a logged security event
+# One attempt at a time from any one address, so a guessing run cannot get round the wait
+# by sending its guesses side by side. The next few wait their turn rather than being
+# refused, since a household can share an address. Behind a proxy that doesn't say who is
+# asking, a stranger can still keep that queue full: FORWARDED_ALLOW_IPS is the answer
+# to that (docs/guide/09-docker.md), not anything that can be done here. Per address, never box-wide: a limit a stranger could fill
+# for everybody would be the lockout this design refuses to have. The ceilings only bound
+# memory; waiting costs no thread (see _login_attempt).
+_LOGIN_WAITING_MAX = 256
+_LOGIN_QUEUE_MAX = 6
+_login_waiting = {}         # address -> [lock, how many hold or want it]
 
 
 def _login_delay():
@@ -227,7 +278,46 @@ def _login_delay():
         n = _login_fails
     if n <= 0:
         return 0.0
-    return min(_LOGIN_DELAY_CAP, 0.5 * (2 ** (n - 1)))
+    # The exponent is capped, not just the result: 2 ** 1024 does not fit a float, and
+    # the OverflowError made every sign-in a 500, the owner's included.
+    return min(_LOGIN_DELAY_CAP, 0.5 * 2 ** min(n - 1, 8))
+
+
+def _login_address(request):
+    """Who is asking. A whole IPv6 /64 is one household, and one attacker."""
+    host = (request.client.host if request.client else "") or "?"
+    try:
+        ip = ipaddress.ip_address(host.split("%")[0])
+    except ValueError:
+        return host
+    if ip.version == 6 and not ip.ipv4_mapped:
+        return str(ipaddress.ip_network((ip, 64), strict=False))
+    return str(ip)
+
+
+@contextlib.asynccontextmanager
+async def _login_attempt(request):
+    """Hold this address's one place in the queue, and pay the wait.
+
+    Awaited on the event loop rather than slept on the threadpool: forty sleeping
+    threads is every request on the box waiting for somebody else's guesses.
+    """
+    who = _login_address(request)
+    place = _login_waiting.get(who)
+    if place[1] >= _LOGIN_QUEUE_MAX if place else len(_login_waiting) >= _LOGIN_WAITING_MAX:
+        raise HTTPException(status_code=429, headers={"Retry-After": "5"},
+                            detail="Another sign-in is still being checked. Try again "
+                                   "in a few seconds.")
+    place = _login_waiting.setdefault(who, [asyncio.Lock(), 0])
+    place[1] += 1
+    try:
+        async with place[0]:
+            await asyncio.sleep(_login_delay())
+            yield
+    finally:
+        place[1] -= 1
+        if not place[1]:
+            _login_waiting.pop(who, None)
 
 
 def _login_failed(username):
@@ -248,8 +338,12 @@ def _login_succeeded():
 
 
 @app.post("/api/auth/login")
-def login(body: Login, response: Response):
-    time.sleep(_login_delay())            # pay the accumulated cost before answering
+async def login(body: Login, request: Request, response: Response):
+    async with _login_attempt(request):
+        return await run_in_threadpool(_sign_in, body, response)
+
+
+def _sign_in(body, response):
     # The gate first, and counted like a wrong password: a guessing run against the
     # token pays the same escalating delay.
     if WEB.gate_token() and not WEB.token_matches(body.token, WEB.gate_token()):
@@ -345,17 +439,22 @@ def setup_state(request: Request):
         },
         "hostname": P.hostname(),
         "version": __version__,
+        "container": P.container_info(),
     }
 
 
 @app.post("/api/setup/user")
-def setup_user(body: SetupUser, response: Response):
+async def setup_user(body: SetupUser, request: Request, response: Response):
+    # The same escalating wait a wrong password pays: before an account exists this is
+    # the one open path that checks the access token, and it must not be the fast one.
+    async with _login_attempt(request):
+        return await run_in_threadpool(_create_first_user, body, response)
+
+
+def _create_first_user(body, response):
     if db.has_users():
         raise HTTPException(status_code=400, detail="An account already exists")
-    # The same escalating delay a wrong password pays: before an account exists this
-    # is the one open path that checks the token, and it must not be the fast one.
     if WEB.gate_token() and not WEB.token_matches(body.token, WEB.gate_token()):
-        time.sleep(_login_delay())
         _login_failed(body.username)
         raise HTTPException(status_code=401, detail="Wrong access token")
     if len(body.password) < 8:
@@ -384,6 +483,12 @@ DISC_NAMES = {"uhd": ("4K UHD disc", "4K UHD discs"),
               "bluray": ("Blu-ray", "Blu-rays"),
               "dvd": ("DVD", "DVDs")}
 DISC_ORDER = ("uhd", "bluray", "dvd")
+
+
+def _goes_direct(kind="movie"):
+    """What rip.use_direct answers, through the probe that a dead NAS can't hold up."""
+    return (db.get("transfer_mode") == "direct"
+            and bool(P.library_probe(db.destination(kind)[0])["mounted"]))
 
 
 def _capacity(free_bytes, direct=None):
@@ -415,7 +520,7 @@ def _capacity(free_bytes, direct=None):
     """
     streaming = SH.Transport.supports_follow_copy
     if direct is None:
-        direct = RIP.use_direct()
+        direct = _goes_direct()
     usable = max(0, free_bytes - WINDOW_BYTES)
     by_kind = {k: int(usable // v) for k, v in DISC_BYTES.items()}
     discs = by_kind["bluray"]
@@ -426,7 +531,8 @@ def _capacity(free_bytes, direct=None):
         # The films are not going here, so the card's size is not the limit. Say where
         # they are going instead -- the number somebody wants when rips go direct is
         # their library's free space, which the Library panel already shows.
-        mode, phrase = "direct", "Rips go straight to your library — the card isn't the limit"
+        mode, phrase = "direct", ("Rips go straight to your library" if P.IS_CONTAINER else
+                                  "Rips go straight to your library — the card isn't the limit")
     elif any(by_kind[k] for k in DISC_ORDER):
         mode = "burst"
         parts = []
@@ -458,31 +564,37 @@ def status(user=Depends(require_user)):
     # runs every 1.2 s during a rip, and it used to enumerate the drives three times
     # (here, in the diagnosis and in the Auto Rip checklist) and ask MakeMKV, the
     # default share and the card twice each.
-    drives = P.optical_drives()
-    mk = P.makemkv_status()
-    share = db.default_share()
-    storage = P.storage_status()
+    raw = P.optical_drives()
+    mk, share, storage = P.makemkv_status(), db.default_share(), P.storage_status()
+    cap = _capacity(storage["free_bytes"])
+    clock, wifi = P.clock_status(), P.wifi_status()
+    optical = P.optical_diagnosis(drives=raw)
+    drives = _drive_report(drives=raw)
     # The user should never see a gigabyte: capacity is expressed in discs and mode.
     return {
         "version": __version__,
         "hostname": P.hostname(),
+        "container": P.container_info(),
         "system": P.system_status(),
-        "storage": dict(storage, **_capacity(storage["free_bytes"])),
-        "optical": P.optical_diagnosis(drives=drives),
-        "clock": P.clock_status(),
-        "wifi": P.wifi_status(),
+        "storage": dict(storage, **cap),
+        "optical": optical,
+        "clock": clock,
+        "wifi": wifi,
         "makemkv": mk,
-        "drives": _drive_report(drives=drives),
+        "drives": drives,
+        # The Health table, derived once here; MQTT's system/health reads the same list.
+        "health": SY.health(clock, mk, drives, share, wifi, storage, cap.get("mode"),
+                            optical=optical),
         # Four fields, not the row. The row carries the SMB password, and the browser
         # has never needed it -- same argument as /api/setup/state, which was handing
         # it out to anyone at all.
         "share": _share_out(share),
         "setup_complete": bool(db.get("setup_complete")),
-        "autorip": _autorip_state(mk=mk, share=share, drives=drives, storage=storage),
+        "autorip": _autorip_state(mk=mk, share=share, drives=raw, cap=cap),
         # A refused duplicate leaves no job and no file, so this is the only trace of
         # it. The page turns it into "you already ripped this, here it is".
         "duplicate": RIP.pending_duplicate(),
-        "library": P.library_status(),
+        "library": P.library_probe(),
         "led": {"detected": LED.available(), "state": LED.current_state(),
                 "device": LED.SPI_DEV},
         "power": PWR.status(),
@@ -498,7 +610,8 @@ def _share_out(share):
 
 @app.post("/api/drive/eject")
 def drive_eject(user=Depends(require_user)):
-    return P.eject()
+    # A toggle: an open tray is pulled back in. See `tray_button`.
+    return P.tray_button()
 
 
 @app.post("/api/drive/close")
@@ -586,6 +699,8 @@ def drive_signal_test(body: SignalTest = SignalTest(), user=Depends(require_user
         raise HTTPException(status_code=400,
                             detail="Riparr is working on a disc — this would fight it "
                                    "for the drive. Try again when it has finished.")
+    if RIP.signalling():
+        raise HTTPException(status_code=400, detail="It's doing that right now.")
     d = next((x for x in P.optical_drives() if x.get("present")), None)
     if body.mode in ("flash", "both") and not d:
         raise HTTPException(status_code=400,
@@ -764,11 +879,11 @@ def _library_room(drive):
     kinds = (["music"] if RIP.disc_family(drive) == "cd" else ["movie", "tv"])
     room = []
     for kind in kinds:
-        if not RIP.use_direct(kind=kind):
+        if not _goes_direct(kind):
             return None
         try:
             share, _ = db.destination(kind)
-            free = P.library_status(share).get("free_bytes")
+            free = P.library_probe(share).get("free_bytes")
         except Exception:
             free = None
         if not free:
@@ -777,7 +892,10 @@ def _library_room(drive):
     return min(room) if room else None
 
 
-def _autorip_state(mk=None, share=None, drives=None, storage=None):
+_ASK = object()
+
+
+def _autorip_state(mk=_ASK, share=_ASK, drives=_ASK, cap=_ASK):
     """Auto Rip's prerequisites, every one of them, whether or not it is met.
 
     This used to return only the things that were wrong. That is the right shape for
@@ -797,11 +915,17 @@ def _autorip_state(mk=None, share=None, drives=None, storage=None):
     does not ask each question twice; every other caller passes nothing and they are
     asked here.
     """
-    mk = P.makemkv_status() if mk is None else mk
-    share = db.default_share() if share is None else share
-    drives = P.optical_drives() if drives is None else drives
-    storage = P.storage_status() if storage is None else storage
-    cap = _capacity(storage["free_bytes"])
+    # A caller that has just looked these up hands them over. MQTT does, every thirty
+    # seconds for as long as the box is on, and probing the drive and MakeMKV twice
+    # each time to arrive at one boolean is real work on this board.
+    if mk is _ASK:
+        mk = P.makemkv_status()
+    if share is _ASK:
+        share = db.default_share()
+    if drives is _ASK:
+        drives = P.optical_drives()
+    if cap is _ASK:
+        cap = _capacity(P.storage_status()["free_bytes"])
     warn_days = int(db.get("warn_key_days") or 7)
     checks = []
 
@@ -877,7 +1001,7 @@ def _autorip_state(mk=None, share=None, drives=None, storage=None):
               "#/settings/library")
     else:
         check("Somewhere to put the files", "ok",
-              "//%s/%s" % (share["host"], share["path"]))
+              SH.describe(share["host"], share["path"]))
 
     # 5. Room to work. Not a blocker: under D11 a small buffer means stream mode, not
     #    a refused disc. "degraded" is the one case where a disc really is turned away,
@@ -911,13 +1035,20 @@ def autorip(user=Depends(require_user)):
 
 @app.post("/api/autorip")
 def autorip_set(body: AutoRip, user=Depends(require_user)):
-    st = _autorip_state()
-    if body.enabled and not st["ready"]:
-        raise HTTPException(
-            status_code=400,
-            detail="Auto Rip isn't ready yet — %s." % st["blockers"][0]["what"])
-    db.set("auto_rip", body.enabled)
+    try:
+        _set_autorip(body.enabled)
+    except ValueError as e:
+        raise HTTPException(status_code=400, detail=str(e))
+    MQ.poke()
     return _autorip_state()
+
+
+def _set_autorip(enabled):
+    """The one way the switch moves, whether a browser or a broker asked."""
+    st = _autorip_state()
+    if enabled and not st["ready"]:
+        raise ValueError("Auto Rip isn't ready yet — %s." % st["blockers"][0]["what"])
+    db.set("auto_rip", bool(enabled))
 
 
 # ─────────────────────────────── settings ───────────────────────────────
@@ -926,17 +1057,17 @@ def autorip_set(body: AutoRip, user=Depends(require_user)):
 # back the same way when untouched, which is what makes "save" on a page you did not
 # retype your SMTP password into not wipe it. `list_shares` established the precedent
 # of never returning a stored password at all; these follow it.
-SECRET_SETTINGS = ("smtp_password", "ntfy_token", "profiling_token")
+SECRET_SETTINGS = db.SECRET_SETTINGS
 SECRET_MASK = "\u2022\u2022\u2022\u2022\u2022\u2022\u2022\u2022"
 
 
 def _redact(s):
     s = dict(s)
-    s.pop("session_secret", None)
-    # Wi-Fi PSKs. Not masked but removed: unlike an SMTP password there is no field on
-    # any settings page to type one back into, so a mask would only be a thing to
-    # accidentally save. The Network page has its own endpoints.
-    s.pop("wifi_networks", None)
+    # Not masked but removed: unlike an SMTP password there is no field on any settings
+    # page to type a Wi-Fi key back into, so a mask would only be a thing to accidentally
+    # save. The Network page has its own endpoints.
+    for k in db.HIDDEN_SETTINGS:
+        s.pop(k, None)
     for k in SECRET_SETTINGS:
         if s.get(k):
             s[k] = SECRET_MASK
@@ -966,6 +1097,9 @@ def _json_body(body):
     return body
 
 
+FOLDER_SETTINGS = {folder_key for _, folder_key, _ in db.KINDS.values()}
+
+
 @app.put("/api/settings")
 def put_settings(body: Any = Body(...), user=Depends(require_user)):
     # A plain `def`, so FastAPI runs it on the threadpool: the validation and the SQLite
@@ -984,6 +1118,8 @@ def put_settings(body: Any = Body(...), user=Depends(require_user)):
     for k, v in body.items():
         if k in SECRET_SETTINGS and v == SECRET_MASK:
             continue                      # unchanged; do not overwrite with the mask
+        if k in FOLDER_SETTINGS and isinstance(v, str):
+            v = db.clean_folder(v)
         db.set(k, v)
     db.migrate_settings()
 
@@ -1014,6 +1150,7 @@ def put_settings(body: Any = Body(...), user=Depends(require_user)):
     # response is the whole settings object, so a client that re-renders from it picks
     # the correction up for free; `adjusted` is there for one that wants to say why.
     adjusted = db.reconcile(body)
+    MQ.poke()                             # a new broker should not wait for the next tick
 
     out = _redact(db.all_settings())
     if adjusted:
@@ -1048,6 +1185,19 @@ def profiling_status(user=Depends(require_user)):
 @app.post("/api/profiling/test")
 def profiling_test(user=Depends(require_user)):
     r = PROF.test()
+    if not r.get("ok"):
+        raise HTTPException(status_code=400, detail=r.get("error"))
+    return r
+
+
+@app.get("/api/mqtt")
+def mqtt_status(user=Depends(require_user)):
+    return MQ.status()
+
+
+@app.post("/api/mqtt/test")
+def mqtt_test(user=Depends(require_user)):
+    r = MQ.test()
     if not r.get("ok"):
         raise HTTPException(status_code=400, detail=r.get("error"))
     return r
@@ -1110,7 +1260,7 @@ def shares_list(user=Depends(require_user)):
     """
     return {"shares": db.list_shares(),
             "destinations": db.destinations(),
-            "library": {k: P.library_status(db.destination(k)[0]) for k in db.KINDS}}
+            "library": {k: P.library_probe(db.destination(k)[0]) for k in db.KINDS}}
 
 
 @app.get("/api/system/components")
@@ -1185,6 +1335,15 @@ def shares_remount(user=Depends(require_user)):
     and then leaves the page looking identical is indistinguishable from one that does
     nothing, and this is exactly the moment somebody is already suspicious.
     """
+    if P.IS_CONTAINER:
+        # Nothing to mount from in here, but a folder that was away may be back.
+        P.library_probe_forget()
+        lib = {k: P.library_status(db.destination(k)[0]) for k in db.KINDS}
+        why = []
+        for v in lib.values():
+            if v.get("reason") and v["reason"] not in why:
+                why.append(v["reason"])
+        return {"ok": not why, "message": " ".join(why) or "Connected.", "library": lib}
     if not P.request_remount():
         raise HTTPException(
             status_code=503,
@@ -1192,22 +1351,50 @@ def shares_remount(user=Depends(require_user)):
                    "over SSH to add it: sudo bash /opt/riparr/tools/install.sh")
 
     # The mount is a systemd oneshot reached through a path unit, so there is no return
-    # value to wait on -- poll the thing that actually matters instead. cifs mounts on
-    # this hardware land in about a second; 20 is generous enough for a NAS that has to
-    # spin its disks up first.
-    deadline = time.time() + 20
+    # value to wait on. The mount script writes its status file when it finishes, so wait
+    # for one newer than this request; a box whose script predates that file falls back
+    # to watching the mounts themselves, as it always did.
+    asked = time.time()
+    lib = {}
+
+    def check():
+        nonlocal lib
+        P.library_probe_forget()         # the page asks again as soon as this answers
+        lib = {k: P.library_status(db.destination(k)[0]) for k in db.KINDS}
+        return all(v.get("mounted") for v in lib.values())
+
+    deadline = asked + 25
     while time.time() < deadline:
         time.sleep(0.5)
-        lib = {k: P.library_status(db.destination(k)[0]) for k in db.KINDS}
-        if any(v.get("mounted") for v in lib.values()):
+        if check():
             return {"ok": True, "message": "Reconnected.", "library": lib}
+        try:
+            if os.path.getmtime(P.MOUNT_STATUS) >= asked - 1:
+                break
+        except OSError:
+            pass
+    check()
 
-    lib = {k: P.library_status(db.destination(k)[0]) for k in db.KINDS}
-    return {"ok": False,
-            "message": "Riparr asked, but the share still isn't mounted. The machine "
-                       "is probably asleep or off the network — nothing here needs "
-                       "changing, and rips will use the card until it answers.",
-            "library": lib}
+    # "Any one mounted" used to count as reconnected, so a box with films on one share
+    # and data discs on another said "Reconnected." while half its destinations were
+    # still on the card. Say which, and why, in the NAS's own terms where there are any.
+    down = [k for k, v in lib.items() if not v.get("mounted")]
+    reasons = []
+    for k in down:
+        r = lib[k].get("reason")
+        if r and r not in reasons:
+            reasons.append(r)
+    if reasons:
+        message = " ".join(reasons)
+    else:
+        message = ("Riparr asked, but the share still isn't mounted. The machine is "
+                   "probably asleep or off the network — rips will use the card until it "
+                   "answers.")
+    if len(down) < len(lib):
+        message = "Partly reconnected; %s still not. %s" % (
+            ", ".join(db.KINDS[k][2].lower() for k in down), message)
+    return {"ok": False, "message": message, "library": lib,
+            "diagnostics": "/api/system/diagnostics"}
 
 
 @app.post("/api/shares/discover")
@@ -1325,6 +1512,8 @@ def _saved_networks():
 
 @app.post("/api/wifi/scan")
 def wifi_scan(user=Depends(require_user)):
+    if P.IS_CONTAINER:
+        raise HTTPException(status_code=400, detail=CT.WIFI)
     nets = P.wifi_scan()
     # Only claim a band limit the hardware actually has. Most supported boards are
     # dual-band (some Wi-Fi 6); the Raspberry Pi Zero 2 W is the 2.4 GHz-only exception,
@@ -1556,6 +1745,8 @@ class DiscAnswer(BaseModel):
     episode_titles: Dict[str, str] = None   # title index -> a name typed by hand
     order: List[int] = None             # title indexes, in the order they should go
     extras: Dict[str, str] = None       # extras to rip: title index -> what to call it
+    specials: Dict[str, int] = None     # episode rows filed as specials: index -> S00 number
+    as_film: bool = False               # a held season plan, filed as a film instead
 
 
 @app.post("/api/queue/{job_id}/answer")
@@ -1569,7 +1760,8 @@ def rip_answer(job_id: int, body: DiscAnswer, user=Depends(require_user)):
                              season=body.season, first_episode=body.first_episode,
                              series_id=body.series_id, include=body.include,
                              episode_titles=body.episode_titles, order=body.order,
-                             extras=body.extras)
+                             extras=body.extras, as_film=body.as_film,
+                             specials=body.specials)
     if not ok:
         raise HTTPException(status_code=400, detail=message)
     return {"ok": True, "message": message}
@@ -1594,6 +1786,18 @@ def tv_episode_list(series_id: int, season: int = None, user=Depends(require_use
     if season is not None:
         eps = [e for e in eps if e["season"] == season]
     return {"episodes": eps, "credit": "TVmaze"}
+
+
+@app.get("/api/tv/guide")
+def tv_guide(series_id: int, season: int, user=Depends(require_user)):
+    """One season's names by number, from the guide the plan numbers from (TMDB when
+    there is a key, else TVmaze), and its DVD order when that differs. The episode
+    prompt renames its rows from this the moment a different series or season is
+    picked, so what is on screen is what accepting will file."""
+    listed, numbering = RIP._guide(series_id, db.get("tmdb_api_key"))
+    dvd = TV.dvd_map_for(TV.dvd_order(series_id), season) if listed else {}
+    return {"names": TV.guide_names(listed, season), "numbering": numbering,
+            "dvd_map": {str(k): v for k, v in dvd.items()}}
 
 
 @app.post("/api/discs/{fingerprint}/rerip")
@@ -1634,6 +1838,7 @@ def _start_rerip(fingerprint, what=None):
     already-working-on-a-disc guard rather than by ejecting the disc.
     """
     RIP.arm_force(fingerprint)
+    RIP.hold_disc()                   # it may be mid-way through refusing this very disc
     d = next((x for x in P.optical_drives() if x.get("present")), None)
     if not d:
         ok, message = P.close_tray()
@@ -1940,6 +2145,9 @@ def makemkv_key(body: MakeMKVKey, user=Depends(require_user)):
     rather than waiting for the next scheduled lookup.
     """
     key = body.key.strip()
+    bad = db.check_setting("makemkv_key", key)
+    if bad:
+        raise HTTPException(status_code=400, detail=bad)
     db.set("makemkv_key", key)
 
     ok, message = MK.apply_key(key)
@@ -1951,6 +2159,33 @@ def makemkv_key(body: MakeMKVKey, user=Depends(require_user)):
     return {"ok": ok, "registered": ok, "message": message,
             "expires": db.get("makemkv_key_expires") or None,
             "stale": bool(db.get("makemkv_key_stale"))}
+
+
+@app.get("/api/makemkv/keydb")
+def keydb_status(user=Depends(require_user)):
+    """Whether there is a KEYDB.cfg and how big it is. Its contents never come back out."""
+    return KEYDB.status()
+
+
+@app.put("/api/makemkv/keydb")
+async def keydb_upload(request: Request, user=Depends(require_user)):
+    """The file itself as the request body, so it is written as it arrives rather than
+    buffered: python-multipart would spool it to /tmp, which is memory on some boards."""
+    length = request.headers.get("content-length") or ""
+    try:
+        return await KEYDB.store(request.stream(),
+                                 int(length) if length.isdigit() else None)
+    except KEYDB.Refused as e:
+        raise HTTPException(status_code=400, detail=str(e))
+    except OSError as e:
+        raise HTTPException(status_code=500,
+                            detail="Riparr couldn't save the file (%s)." % e)
+
+
+@app.delete("/api/makemkv/keydb")
+def keydb_remove(user=Depends(require_user)):
+    KEYDB.remove()
+    return KEYDB.status()
 
 
 # ─────────────────────────────── updates ───────────────────────────────
@@ -1982,11 +2217,10 @@ def update_install_state(user=Depends(require_user)):
 
 @app.get("/api/config/export")
 def config_export(user=Depends(require_user)):
-    s = db.all_settings()
-    s.pop("session_secret", None)
+    s, omitted = db.without_secrets(db.all_settings())
     return JSONResponse(
         {"version": __version__, "exported_at": int(time.time()),
-         "settings": s, "shares": db.list_shares()},
+         "settings": s, "omitted": omitted, "shares": db.list_shares()},
         headers={"Content-Disposition": 'attachment; filename="riparr-config.json"'})
 
 
@@ -2024,6 +2258,10 @@ def config_import(body: Any = Body(...), user=Depends(require_user)):
     if need_password:
         parts.append("re-enter the password for %s before it can be used"
                      % ", ".join(need_password))
+    secrets = db.still_needed(body.get("omitted"))
+    if secrets:
+        parts.append("these were left out of the file and have to be entered again: %s"
+                     % ", ".join(secrets))
     if discs:
         parts.append("%d disc%s remembered" % (discs, "" if discs == 1 else "s"))
     return {"ok": True, "settings_imported": n, "rejected": rejected,
@@ -2072,6 +2310,15 @@ def system_log_download(name: str, user=Depends(require_user)):
     return FileResponse(path, media_type="text/plain", filename=name)
 
 
+@app.get("/api/system/diagnostics")
+def system_diagnostics(user=Depends(require_user)):
+    """Everything we would ask for to diagnose a box, in one zip, secrets removed."""
+    name, data = DIAG.build()
+    SY.component("Logs").info("Diagnostics downloaded (%d KB)", len(data) // 1024)
+    return Response(content=data, media_type="application/zip",
+                    headers={"Content-Disposition": 'attachment; filename="%s"' % name})
+
+
 @app.delete("/api/system/logs")
 def system_logs_clear(user=Depends(require_user)):
     return {"ok": True, "deleted": SY.delete_log_files()}
@@ -2109,7 +2356,8 @@ def system_backup_download(name: str, user=Depends(require_user)):
 def system_backup_restore(name: str, user=Depends(require_user)):
     r = SY.restore_backup(name)
     if not r.get("ok"):
-        raise HTTPException(status_code=404, detail=r.get("error", "Restore failed"))
+        raise HTTPException(status_code=404 if r.get("missing") else 400,
+                            detail=r.get("error", "Restore failed"))
     return r
 
 

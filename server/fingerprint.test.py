@@ -48,13 +48,13 @@ drive = {"device": "/dev/sr0", "label": "POKEMON_MEWTWO_RETURNS", "media": "DVD-
 real_read_titles = rip.read_titles
 
 print("a readable disc hashes its titles")
-rip.read_titles = lambda device, disc=None, on_progress=None: [
+rip.read_titles = lambda device, disc=None, on_progress=None, cancelled=None: [
     {"index": 0, "seconds": 3777}, {"index": 1, "seconds": 622}]
 want = hashlib.sha1(b"POKEMON_MEWTWO_RETURNS|DVD-R|0:3777|1:622").hexdigest()
 check("label, media and every title, in order", rip.fingerprint(drive), want)
 
 print("a scan that finds nothing is a data disc, known by its size")
-rip.read_titles = lambda device, disc=None, on_progress=None: []
+rip.read_titles = lambda device, disc=None, on_progress=None, cancelled=None: []
 want = hashlib.sha1(b"POKEMON_MEWTWO_RETURNS|DVD-R|bytes:3636133888").hexdigest()
 check("label, media and the disc's size", rip.fingerprint(drive), want)
 check("two data discs of different sizes are two discs",
