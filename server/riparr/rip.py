@@ -1851,8 +1851,10 @@ def _cleanup_staging(job):
 # Characters SMB and NTFS refuse outright. A film called "Mission: Impossible" is not
 # an edge case, and a rip that succeeds for forty minutes and then cannot be written
 # because of a colon is the worst possible place to discover that.
-_ILLEGAL = re.compile(r'[<>"|?*\x00-\x1f]')
-_SEPARATORS = re.compile(r'[/\\:]')
+_ILLEGAL = re.compile(r'[<>"|?*\x00-\x1f\x7f]')
+# `;` is legal on a share and not in an smbclient command, where it ends one and starts
+# the next -- see shares._q.
+_SEPARATORS = re.compile(r'[/\\:;]')
 
 
 def sanitise(name):

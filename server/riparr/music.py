@@ -44,6 +44,7 @@ import json
 import os
 import re
 import shutil
+import stat
 import subprocess
 import threading
 import time
@@ -1004,7 +1005,7 @@ def _parse_listing(text):
             continue
         path = m.group(3)
         if m.group(1).startswith("l"):
-            path = path.split(" -> ")[0]
+            continue                       # a link is not music; copy_data_disc drops it
         # A prefix, not a set of characters: lstrip("./") would turn ".hidden.mp3"
         # into "hidden.mp3", a file that does not exist.
         while path.startswith("./"):
@@ -1015,6 +1016,38 @@ def _parse_listing(text):
             continue                       # never write outside the job's folder
         out.append((path, int(m.group(2)), m.group(1).startswith("d")))
     return out
+
+
+# What SMB refuses in a name, plus what means something to smbclient (shares._q).
+_UNSAFE_NAME = re.compile(r'[<>:"|?*;\\\x00-\x1f\x7f]')
+
+
+def _make_safe(dest):
+    """Everything a disc put under `dest`, reduced to plain files with plain names.
+
+    A disc can carry symlinks. Following one that points at this box's own database
+    would copy it to the library as a song, so links and anything else that is not a
+    file or a folder are removed before any of it is looked at. Names that a share
+    would refuse, or that smbclient would read as a command, have the characters
+    replaced; two that come out the same are numbered apart.
+    """
+    for root, dirs, files in os.walk(dest, topdown=False):
+        for name in files + dirs:
+            p = os.path.join(root, name)
+            mode = os.lstat(p).st_mode
+            if not stat.S_ISREG(mode) and not stat.S_ISDIR(mode):
+                os.unlink(p)
+                continue
+            if not _UNSAFE_NAME.search(name) and name == name.rstrip(". "):
+                continue
+            stem, ext = os.path.splitext(name.rstrip(". "))
+            stem = _UNSAFE_NAME.sub(" ", stem).strip(" ").rstrip(".") or "_"
+            ext = _UNSAFE_NAME.sub("", ext)
+            n, want = 2, stem + ext
+            while os.path.lexists(os.path.join(root, want)):
+                want = "%s (%d)%s" % (stem, n, ext)
+                n += 1
+            os.rename(p, os.path.join(root, want))
 
 
 def copy_data_disc(device, dest, cancel, on_progress=None, total=0):
@@ -1042,6 +1075,7 @@ def copy_data_disc(device, dest, cancel, on_progress=None, total=0):
             on_progress(min(_tree_bytes(dest), total), total)
         time.sleep(1)
     err = (proc.stderr.read() or "").strip() if proc.stderr else ""
+    _make_safe(dest)
     kept = []
     music_dirs = set()
     for root, _dirs, files in os.walk(dest):

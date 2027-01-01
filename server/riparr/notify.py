@@ -113,6 +113,21 @@ def _check_url(url):
     return url
 
 
+class _NoRedirect(urllib.request.HTTPRedirectHandler):
+    def redirect_request(self, req, fp, code, msg, headers, newurl):
+        return None                       # urllib then raises the 3xx as an HTTPError
+
+
+_no_redirect = urllib.request.build_opener(_NoRedirect)
+
+
+def open_no_redirect(req, timeout):
+    """urlopen, refusing to be redirected. For any request with an Authorization header:
+    urllib copies every header to wherever a redirect points, another host included, and
+    turns the POST into a GET that reports success with the message lost."""
+    return _no_redirect.open(req, timeout=timeout)
+
+
 def _post(url, data, headers=None, content_type="application/json"):
     _check_url(url)
     body = data if isinstance(data, bytes) else json.dumps(data).encode()
@@ -121,7 +136,10 @@ def _post(url, data, headers=None, content_type="application/json"):
     req.add_header("User-Agent", "Riparr")
     for k, v in (headers or {}).items():
         req.add_header(k, v)
-    with urllib.request.urlopen(req, timeout=TIMEOUT) as r:
+    # A webhook with no credential may answer with a redirect and mean it (Google Apps
+    # Script does). One that carries a token must not be sent on.
+    send = open_no_redirect if req.has_header("Authorization") else urllib.request.urlopen
+    with send(req, timeout=TIMEOUT) as r:
         return r.status
 
 

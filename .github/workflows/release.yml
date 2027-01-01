@@ -24,14 +24,11 @@ on:
         required: false
         default: "dev"
 
-# contents: to publish the release. id-token and attestations: to sign the build
-# provenance of what it publishes (actions/attest-build-provenance), which is what
-# lets a box, or a person, check that an archive was built by this workflow from a
-# commit in this repository rather than merely that its checksum matches.
+# Read-only, for every job that builds: they install tools from PyPI, apt and Cygwin, and
+# none of that code has any business holding the right to publish or to sign. The release
+# job asks for what it needs itself.
 permissions:
-  contents: write
-  id-token: write
-  attestations: write
+  contents: read
 
 jobs:
   build:
@@ -701,6 +698,14 @@ jobs:
     name: Publish
     needs: [build, appliance]
     runs-on: ubuntu-latest
+    # contents: to publish the release. id-token and attestations: to sign the build
+    # provenance of what it publishes (actions/attest-build-provenance), which is what
+    # lets a box, or a person, check that an archive was built by this workflow from a
+    # commit in this repository rather than merely that its checksum matches.
+    permissions:
+      contents: write
+      id-token: write
+      attestations: write
     if: startsWith(github.ref, 'refs/tags/v')
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1

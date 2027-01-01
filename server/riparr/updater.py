@@ -8,6 +8,7 @@ checks GitHub for a release and asks for it by tag; the root side
 running version is never touched until the new one is in place and checked.
 """
 import json
+import os
 import re
 import time
 import urllib.error
@@ -16,7 +17,16 @@ import urllib.request
 from . import __version__
 from . import container as CT, platform as P
 
-REPO = "jackharvest/riparr"
+
+def _repo():
+    """Where updates come from: RIPARR_REPO, or this fork. packaging/riparr-update.sh
+    has the same default and the same rule, and is the one that installs anything."""
+    want = os.environ.get("RIPARR_REPO") or DEFAULT_REPO
+    return want if re.fullmatch(r"[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+", want) else DEFAULT_REPO
+
+
+DEFAULT_REPO = "cdower/riparr"
+REPO = _repo()
 GITHUB_API = "https://api.github.com"
 
 

@@ -12,6 +12,9 @@ on:
     branches: ["**"]
   pull_request:
 
+permissions:
+  contents: read
+
 jobs:
   # The same hooks that run before every commit, for the commits made without them:
   # ruff over every Python file, ty over each uv project, and server/requirements.txt
@@ -261,6 +264,14 @@ jobs:
       - name: A backup restores everything it carried
         run: |
           server/.venv/bin/python server/backup-restore.test.py
+
+      # Names off a disc used to be able to become smbclient commands, 1,025 wrong
+      # passwords locked the owner out, and a backup carried the key that signs cookies.
+      - name: A hostile disc, neighbour or broker gets nowhere
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq --no-install-recommends libarchive-tools >/dev/null
+          server/.venv/bin/python server/hardening.test.py
 
       # Two cancels that were heard and then ignored: one during the identify scan,
       # overwritten by "queued" when the scan finished; one during a real upload,

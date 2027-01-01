@@ -317,10 +317,13 @@ def create_backup(kind="manual"):
     name = "riparr_backup_v%s_%s_%s.zip" % (__version__, kind, stamp)
     path = os.path.join(BACKUP_DIR, name)
 
+    settings, omitted = db.without_secrets(db.all_settings())
     payload = {
         "version": __version__,
         "created_at": int(time.time()),
-        "settings": db.all_settings(),
+        "settings": settings,
+        # Names only, so a restore can say what has to be typed in again.
+        "omitted": omitted,
         "shares": [dict(s) for s in db.list_shares()],
         "discs": [dict(d) for d in db.list_discs(limit=100000)],
     }
@@ -328,8 +331,6 @@ def create_backup(kind="manual"):
     # to themselves, so the password never goes in it -- the restore re-prompts.
     for s in payload["shares"]:
         s.pop("password", None)
-    for k in db.NOT_BACKED_UP:
-        payload["settings"].pop(k, None)
 
     with zipfile.ZipFile(path, "w", zipfile.ZIP_DEFLATED) as z:
         z.writestr("riparr.json", json.dumps(payload, indent=2))
@@ -405,9 +406,15 @@ def _apply(payload, name):
     out = {"ok": True, "settings": n, "rejected": rejected,
            "shares_restored": restored, "shares_need_password": need_password,
            "discs": discs}
+    notes = []
     if need_password:
-        out["note"] = ("Share passwords are not stored in a backup: re-enter the "
-                       "password for %s before it can be used." % ", ".join(need_password))
+        notes.append("Share passwords are not stored in a backup: re-enter the "
+                     "password for %s before it can be used." % ", ".join(need_password))
+    secrets = db.still_needed(payload.get("omitted"))
+    if secrets:
+        notes.append("Also left out, and to be entered again: %s." % ", ".join(secrets))
+    if notes:
+        out["note"] = " ".join(notes)
     return out
 
 

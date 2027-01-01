@@ -47,7 +47,7 @@ HERE="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 # shellcheck source=packaging/status-lib.sh
 . "$HERE/status-lib.sh"
 STATE="$STATUS_DIR/update.state"
-REPO="${RIPARR_REPO:-jackharvest/riparr}"
+REPO="${RIPARR_REPO:-cdower/riparr}"
 BASE="${RIPARR_RELEASE_BASE:-https://github.com/$REPO/releases/download}"
 ASSET=riparr-server.tar.gz
 SUMS=SHA256SUMS.txt

@@ -71,7 +71,16 @@ The other direction -- root telling the service something -- goes through
 could be made to write through a symlink the service planted there, into any file on
 the box; so none does. The one root process that must leave something in `/run/riparr`
 (the power button handler, whose request the service deletes to acknowledge) creates
-it with `O_EXCL | O_NOFOLLOW` and never writes through an existing name.
+it with `O_EXCL | O_NOFOLLOW` and never writes through an existing name. Two others
+create an empty file there the same way: `password-reset.py`, and `apply-system.sh` when
+it asks for the disc tools.
+
+One thing root does for the service is not behind a request. `riparr.service` runs
+`password-reset.py` as root before each start; it removes `riparr-reset` or
+`riparr-reset.txt` from the boot partition, never reads it, and leaves the note the
+service clears the account on. The proof of ownership is having the card in your hand.
+The note grants nothing new: whoever can write in `/run/riparr` is already the service,
+which owns the database.
 
 Root helpers run the system `python3`, never the service's virtualenv, and none of them
 `source` or `eval` anything that passed through a service-writable file: the watchdog
@@ -163,13 +172,30 @@ is where the answer goes.
 ## The web interface
 
 One login; sessions are signed cookies (`HttpOnly`, `SameSite=Lax`, `Secure` behind
-TLS) and a password change revokes them all. State-changing requests must come from the
+TLS) and a password change or reset revokes them all. Wrong passwords cost a growing
+wait, up to five seconds, one attempt at a time per address; there is no lockout, because
+a stranger could trigger it against the owner. State-changing requests must come from the
 page itself (origin check and a custom header) or carry the bearer token; every response
 carries a self-only Content-Security-Policy and the standard hardening headers; request
 bodies are capped. `RIPARR_AUTH_TOKEN` adds a second factor the whole API needs.
 `/metrics` is outside `/api` and outside both: it is a 404 unless `RIPARR_METRICS_TOKEN`
 is set, and then answers only to that bearer token, which opens nothing else.
 `riparr/web.py` has the details and `server/web-edge.test.py` the proof.
+
+## What the outside gets to name
+
+A disc names its files, its volume and its album, and online databases name the rest.
+Those names reach a share through `smbclient -c`, which splits its argument on `;` before
+it looks at quotes. They are cleaned where they are turned into paths (`rip.sanitise`,
+`music.copy_data_disc`, which also removes links and special files), and `shares._q`
+refuses anything that could still be a command or a mask. `server/hardening.test.py` holds
+the cases.
+
+## What leaves the box
+
+Backups, exports and the diagnostics download contain no password, token, Wi-Fi key,
+webhook address or cookie key (`db.NOT_BACKED_UP`). They do contain share addresses and
+user names, the ntfy topic in a backup or export, the MakeMKV key, and the disc history.
 
 ## Supply chain, in one place
 
@@ -189,11 +215,6 @@ is set, and then answers only to that bearer token, which opens nothing else.
 
 ## Known gaps
 
-- **The password-reset file.** `riparr-reset` on the boot partition is honoured by the
-  service, which must delete it to consume it -- and the boot partition is read-only to
-  the service (it was under the old `ProtectSystem=full` too). Making it writable would
-  hand a compromised service the file every root unit reads its configuration from, so
-  the right fix is a root-side door that consumes the file; it is not in this change.
 - **Provenance on a stock appliance stops at `bound`.** A full Sigstore verification
   needs a verifier the stock image does not carry.
 - **The first update to this version goes through the old door.** A box that updated

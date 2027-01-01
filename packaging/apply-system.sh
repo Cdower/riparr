@@ -157,11 +157,12 @@ done
 # Data files beside the helpers: read by root, never executed, so 0644.
 #   netwatch-settings.py   netwatch.sh runs it as an argument to the system python3
 #   powerkey.py            the power button's root half, same arrangement
+#   password-reset.py      riparr.service runs it as root before each start
 #   makemkv-manifest.json  the MakeMKV installer's one source of versions and hashes
 #   staged-install.sh      sourced by the MakeMKV and DVD-tools installers, never run
 #   status-lib.sh          sourced by every helper that reports progress
 #   safe-untar.py          run as an argument to python3 by the two that unpack archives
-for f in netwatch-settings.py powerkey.py makemkv-manifest.json staged-install.sh \
+for f in netwatch-settings.py powerkey.py password-reset.py makemkv-manifest.json staged-install.sh \
          status-lib.sh safe-untar.py; do
     install_trusted "$PKG/$f" "$LIB/$f" 0644 || true
 done
@@ -278,6 +279,14 @@ if [ -f "$UNITS/riparr-thermal.service" ]; then
     fi
 fi
 
+# Create a request file in the service's own directory. Not `touch`: the service could
+# have left a symlink under that name, and touch would create whatever it pointed at, as
+# root. noclobber opens with O_EXCL, which refuses a link.
+ring() {
+    rm -f "$1"
+    ( set -C; : > "$1" ) 2>/dev/null || true
+}
+
 # DVD backups need dvdbackup and libdvdcss (see packaging/dvdtools-install.sh). Asked
 # for rather than done here: this unit has a two-minute budget, and apt plus a compile
 # that may have to wait for a MakeMKV build's apt lock does not fit in it. Only when
@@ -288,7 +297,7 @@ if [ -f "$UNITS/riparr-dvdtools.path" ] && [ -d "$RUN" ]; then
     if ! command -v dvdbackup >/dev/null 2>&1 \
        || ! command -v genisoimage >/dev/null 2>&1 \
        || ! ldconfig -p 2>/dev/null | grep -q 'libdvdcss\.so\.2'; then
-        touch "$RUN/dvdtools.request"
+        ring "$RUN/dvdtools.request"
         say "DVD backup tools requested (they install in the background)"
     fi
 fi
@@ -300,7 +309,7 @@ if [ -f "$UNITS/riparr-cdtools.path" ] && [ -d "$RUN" ]; then
     # encoder has to reach boxes that already have the others.
     for bin in cd-paranoia cd-info flac lame opusenc oggenc bsdtar; do
         if ! command -v "$bin" >/dev/null 2>&1; then
-            touch "$RUN/cdtools.request"
+            ring "$RUN/cdtools.request"
             say "music CD tools requested (they install in the background)"
             break
         fi

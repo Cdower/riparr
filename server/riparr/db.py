@@ -8,6 +8,7 @@ import copy
 import functools
 import json
 import os
+import re
 import sqlite3
 import threading
 import time
@@ -452,6 +453,10 @@ CHOICES = {
 }
 
 
+_NOT_IN_PATHS = re.compile(r'[;"*?<>|\x00-\x1f\x7f]')
+_CONTROL = re.compile(r"[\x00-\x1f\x7f]")
+
+
 def check_setting(key, value):
     """Why `value` cannot be stored under `key`, or None if it can.
 
@@ -484,6 +489,16 @@ def check_setting(key, value):
         want, ok = "a number", _is_int(value)
     elif isinstance(default, str):
         want, ok = "text", isinstance(value, str)
+        if ok and key.endswith(("_folder", "_template")):
+            # One rule for every door. `..` climbs out of the library, and the rest are
+            # characters a share refuses or smbclient reads as commands (shares._q).
+            if ".." in (p.strip() for p in value.replace("\\", "/").split("/")):
+                return "%s can't contain '..'." % key
+            if _NOT_IN_PATHS.search(value):
+                return ('%s can\'t contain any of ; " * ? < > | or a line break.' % key)
+        # The key is written into MakeMKV's settings.conf, one setting to a line.
+        if ok and key == "makemkv_key" and _CONTROL.search(value.strip()):
+            return "The MakeMKV key can't contain a line break."
     elif isinstance(default, list):
         want, ok = "a list", isinstance(value, list)
     else:
@@ -658,10 +673,30 @@ HIDDEN_SETTINGS = ("session_secret", "wifi_networks")
 NOT_RESTORED = ("session_secret", "mqtt_discovery_published")
 
 # Left out of a backup and of an export, like the share passwords are: both are files
-# that get downloaded and mailed around. With the Mosquitto add-on the broker login is a
-# Home Assistant account, which is more than a file like that should be carrying. It is
-# typed in again after a restore.
-NOT_BACKED_UP = ("mqtt_password",)
+# that get downloaded and mailed around. The cookie key in one of them signs anybody in;
+# a webhook's address is its password. Each is typed in again after a restore onto a new
+# card, and the restore names the ones that were set (see omitted_secrets). Restoring
+# onto the same box loses nothing: what is there already is left alone.
+NOT_BACKED_UP = HIDDEN_SETTINGS + SECRET_SETTINGS + ("discord_webhook", "webhook_url")
+
+_SECRET_NAMES = {
+    "wifi_networks": "Wi-Fi networks", "smtp_password": "the email password",
+    "ntfy_token": "the ntfy token", "tmdb_api_key": "the TMDB key",
+    "mqtt_password": "the MQTT password", "profiling_token": "the profiling token",
+    "discord_webhook": "the Discord webhook", "webhook_url": "the webhook address"}
+
+
+def without_secrets(settings):
+    """(settings fit for a file that leaves the box, the keys left out that were set)."""
+    kept = {k: v for k, v in settings.items() if k not in NOT_BACKED_UP}
+    return kept, sorted(k for k in NOT_BACKED_UP if k in _SECRET_NAMES and settings.get(k))
+
+
+def still_needed(omitted):
+    """In words, which of a backup's left-out secrets this box does not have either."""
+    have = all_settings()
+    return [_SECRET_NAMES[k] for k in _SECRET_NAMES
+            if isinstance(omitted, list) and k in omitted and not have.get(k)]
 
 
 def get(key, default=None):

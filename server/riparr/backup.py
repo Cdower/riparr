@@ -282,6 +282,8 @@ def tree_files(root):
     for d, _dirs, files in os.walk(root):
         for f in files:
             p = os.path.join(d, f)
+            if os.path.islink(p):
+                continue           # never follow a link a disc carried off the disc
             try:
                 size = os.path.getsize(p)
             except OSError:

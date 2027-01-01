@@ -2,6 +2,9 @@
 The Riparr service. API-first: the web UI is just the first client of this API (D2),
 which is what makes Homepage widgets and multi-unit setups nearly free later.
 """
+import asyncio
+import contextlib
+import ipaddress
 import json
 import os
 import threading
@@ -9,6 +12,7 @@ import time
 
 from fastapi import (Body, FastAPI, File, HTTPException, Request, Response, Depends,
                      UploadFile)
+from fastapi.concurrency import run_in_threadpool
 from fastapi.responses import FileResponse, JSONResponse
 from fastapi.staticfiles import StaticFiles
 from typing import Any, Dict, List
@@ -113,6 +117,14 @@ def _rotate_secret():
 RESET_FILENAMES = ("riparr-reset", "riparr-reset.txt")
 
 
+# Left by packaging/password-reset.py, which runs as root before the service starts. The
+# boot partition is read-only to the service, so on a box it is root that consumes the
+# file there. It proves no more than the service already could: anything able to write
+# here could already write the database.
+RESET_HANDED_OVER = os.path.join(os.environ.get("RIPARR_RUN_DIR", "/run/riparr"),
+                                 "password-reset")
+
+
 def _check_password_reset():
     """Honour a reset file left on the boot partition.
 
@@ -126,10 +138,8 @@ def _check_password_reset():
     deleted as it is honoured, so a card that is put back keeps working normally.
     """
     d = P.boot_dir()
-    if not d:
-        return
-    for name in RESET_FILENAMES:
-        path = os.path.join(d, name)
+    paths = [RESET_HANDED_OVER] + [os.path.join(d, n) for n in RESET_FILENAMES if d]
+    for path in paths:
         if not os.path.exists(path):
             continue
         try:
@@ -138,6 +148,9 @@ def _check_password_reset():
             SY.component("Setup").error("Found %s but couldn't remove it: %s", path, e)
             return
         db.clear_users()
+        # Cookies name a user, not a password: without this, one signed before the reset
+        # would be good again as soon as the new account took the old name.
+        _rotate_secret()
         db.set("setup_complete", False)
         SY.component("Setup").warning(
             "Password reset requested from %s. The account has been cleared; the next "
@@ -223,6 +236,12 @@ _LOGIN_LOCK = threading.Lock()
 _login_fails = 0            # consecutive failures across the box; reset on any success
 _LOGIN_DELAY_CAP = 5.0      # seconds; the longest anyone ever waits
 _LOGIN_ALERT_AT = 5         # failures before it becomes a logged security event
+# One attempt at a time from any one address, so a guessing run cannot get round the wait
+# by sending its guesses side by side. Per address, never box-wide: a limit a stranger
+# could fill for everybody would be the lockout this design refuses to have. The ceiling
+# only bounds memory; waiting costs no thread (see _login_attempt).
+_LOGIN_WAITING_MAX = 256
+_login_waiting = set()
 
 
 def _login_delay():
@@ -230,7 +249,41 @@ def _login_delay():
         n = _login_fails
     if n <= 0:
         return 0.0
-    return min(_LOGIN_DELAY_CAP, 0.5 * (2 ** (n - 1)))
+    # The exponent is capped, not just the result: 2 ** 1024 does not fit a float, and
+    # the OverflowError made every sign-in a 500, the owner's included.
+    return min(_LOGIN_DELAY_CAP, 0.5 * 2 ** min(n - 1, 8))
+
+
+def _login_address(request):
+    """Who is asking. A whole IPv6 /64 is one household, and one attacker."""
+    host = (request.client.host if request.client else "") or "?"
+    try:
+        ip = ipaddress.ip_address(host.split("%")[0])
+    except ValueError:
+        return host
+    if ip.version == 6 and not ip.ipv4_mapped:
+        return str(ipaddress.ip_network((ip, 64), strict=False))
+    return str(ip)
+
+
+@contextlib.asynccontextmanager
+async def _login_attempt(request):
+    """Hold this address's one place in the queue, and pay the wait.
+
+    Awaited on the event loop rather than slept on the threadpool: forty sleeping
+    threads is every request on the box waiting for somebody else's guesses.
+    """
+    who = _login_address(request)
+    if who in _login_waiting or len(_login_waiting) >= _LOGIN_WAITING_MAX:
+        raise HTTPException(status_code=429, headers={"Retry-After": "5"},
+                            detail="Another sign-in is still being checked. Try again "
+                                   "in a few seconds.")
+    _login_waiting.add(who)
+    try:
+        await asyncio.sleep(_login_delay())
+        yield
+    finally:
+        _login_waiting.discard(who)
 
 
 def _login_failed(username):
@@ -251,8 +304,12 @@ def _login_succeeded():
 
 
 @app.post("/api/auth/login")
-def login(body: Login, response: Response):
-    time.sleep(_login_delay())            # pay the accumulated cost before answering
+async def login(body: Login, request: Request, response: Response):
+    async with _login_attempt(request):
+        return await run_in_threadpool(_sign_in, body, response)
+
+
+def _sign_in(body, response):
     # The gate first, and counted like a wrong password: a guessing run against the
     # token pays the same escalating delay.
     if WEB.gate_token() and not WEB.token_matches(body.token, WEB.gate_token()):
@@ -353,13 +410,17 @@ def setup_state(request: Request):
 
 
 @app.post("/api/setup/user")
-def setup_user(body: SetupUser, response: Response):
+async def setup_user(body: SetupUser, request: Request, response: Response):
+    # The same escalating wait a wrong password pays: before an account exists this is
+    # the one open path that checks the access token, and it must not be the fast one.
+    async with _login_attempt(request):
+        return await run_in_threadpool(_create_first_user, body, response)
+
+
+def _create_first_user(body, response):
     if db.has_users():
         raise HTTPException(status_code=400, detail="An account already exists")
-    # The same escalating delay a wrong password pays: before an account exists this
-    # is the one open path that checks the token, and it must not be the fast one.
     if WEB.gate_token() and not WEB.token_matches(body.token, WEB.gate_token()):
-        time.sleep(_login_delay())
         _login_failed(body.username)
         raise HTTPException(status_code=401, detail="Wrong access token")
     if len(body.password) < 8:
@@ -1019,9 +1080,6 @@ def put_settings(body: Any = Body(...), user=Depends(require_user)):
             continue                      # unchanged; do not overwrite with the mask
         if k in FOLDER_SETTINGS and isinstance(v, str):
             v = db.clean_folder(v)
-            if ".." in v.split("/"):
-                raise HTTPException(status_code=400,
-                                    detail="A folder path can't contain '..'.")
         db.set(k, v)
     db.migrate_settings()
 
@@ -2045,6 +2103,9 @@ def makemkv_key(body: MakeMKVKey, user=Depends(require_user)):
     rather than waiting for the next scheduled lookup.
     """
     key = body.key.strip()
+    bad = db.check_setting("makemkv_key", key)
+    if bad:
+        raise HTTPException(status_code=400, detail=bad)
     db.set("makemkv_key", key)
 
     ok, message = MK.apply_key(key)
@@ -2114,13 +2175,10 @@ def update_install_state(user=Depends(require_user)):
 
 @app.get("/api/config/export")
 def config_export(user=Depends(require_user)):
-    s = db.all_settings()
-    s.pop("session_secret", None)
-    for k in db.NOT_BACKED_UP:
-        s.pop(k, None)
+    s, omitted = db.without_secrets(db.all_settings())
     return JSONResponse(
         {"version": __version__, "exported_at": int(time.time()),
-         "settings": s, "shares": db.list_shares()},
+         "settings": s, "omitted": omitted, "shares": db.list_shares()},
         headers={"Content-Disposition": 'attachment; filename="riparr-config.json"'})
 
 
@@ -2158,6 +2216,10 @@ def config_import(body: Any = Body(...), user=Depends(require_user)):
     if need_password:
         parts.append("re-enter the password for %s before it can be used"
                      % ", ".join(need_password))
+    secrets = db.still_needed(body.get("omitted"))
+    if secrets:
+        parts.append("these were left out of the file and have to be entered again: %s"
+                     % ", ".join(secrets))
     if discs:
         parts.append("%d disc%s remembered" % (discs, "" if discs == 1 else "s"))
     return {"ok": True, "settings_imported": n, "rejected": rejected,

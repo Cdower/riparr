@@ -497,7 +497,7 @@ the password itself is never written down.
 
 | Setting | Notes |
 |---|---|
-| **Export settings** | Downloads a JSON file. **Do this once you're set up.** Rebuilding a card becomes a 30-second job. |
+| **Export settings** | Downloads a JSON file. **Do this once you're set up.** Rebuilding a card becomes a 30-second job. Passwords, tokens, webhook addresses and Wi-Fi keys are left out, here and in backups; importing says which to enter again |
 | **Import settings** | Restore from that file |
 | **Change password** | Web interface login. Forgotten it? Put an empty file called `riparr-reset` on the card's boot partition — no re-flash, and nothing else is lost |
 | **Update** | Check now, and install. See [Updates](#updates) below |
@@ -528,7 +528,7 @@ change: `sudo systemctl restart riparr riparr-netwatch`.
 | `RIPARR_COOKIE_SECURE` | `0` | `1` marks the sign-in cookies `Secure`. Only behind HTTPS -- over plain HTTP the browser would never send them back |
 | `RIPARR_MAX_BODY_BYTES` | `67108864` | The largest request body the service reads (backup uploads, settings imports) |
 | `RIPARR_UPDATE_REQUIRE_PROVENANCE` | `0` | `1` makes the updater refuse a release whose build attestation it cannot fully verify (needs `gh` or sigstore-python on the box) |
-| `RIPARR_REPO` | `jackharvest/riparr` | Where updates come from. Changing it changes who you trust with root on this box |
+| `RIPARR_REPO` | `cdower/riparr` | Where updates come from. Changing it changes who you trust with root on this box |
 | `RIPARR_LED_SPI` | `/dev/spidev1.0` | The SPI device the status LED is on |
 
 ### Updates

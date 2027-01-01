@@ -42,7 +42,7 @@
 #   --undo                 run tools/uninstall.sh instead (see it for --purge)
 set -euo pipefail
 
-REPO_URL="${RIPARR_REPO_URL:-https://github.com/jackharvest/riparr}"
+REPO_URL="${RIPARR_REPO_URL:-https://github.com/cdower/riparr}"
 BRANCH="${RIPARR_BRANCH:-main}"
 INSTALL_DIR="${RIPARR_INSTALL_DIR:-/opt/riparr}"
 DATA_DIR=/var/lib/riparr

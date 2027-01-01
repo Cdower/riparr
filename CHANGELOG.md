@@ -10,6 +10,37 @@ bother updating.
 
 ## Unreleased
 
+**A forgotten password can be reset from the card again.** The guide has always said to
+put an empty `riparr-reset` file on the boot partition, and on a real box it did nothing:
+the service is not allowed to write there, so it could not take the file away and would
+not act on one it could not remove. Root now does that half just before the service
+starts. A reset also signs out every browser that was signed in before it.
+
+**Wrong passwords can no longer lock you out.** After 1,025 of them in a row, which a
+script gets through in under two hours, every sign-in failed until the box was restarted,
+yours included. Each address now also gets one attempt at a time, so sending guesses
+side by side no longer gets round the wait.
+
+**Backups and exported settings carry no secrets.** The file used to hold your Wi-Fi
+keys, email password, tokens, webhook addresses and the key that signs the login cookie.
+None of them go in any more. Restoring onto the same box changes nothing; on a new card
+the restore tells you which ones to type in again. Older backups still restore everything
+they contain. **Delete any old ones you have mailed or uploaded anywhere.**
+
+**A disc can't give your NAS orders.** A title or a file name with a `;` in it was read by
+the program that copies to network shares as the end of one command and the start of
+another. Names are cleaned on the way in and refused at the last step if anything was
+missed, and links on a data CD are thrown away instead of followed.
+
+**Updates come from this repository**, `cdower/riparr`, and not from the project it was
+forked from, whose releases this version's installer refuses. `RIPARR_REPO` still points
+a box somewhere else, and the update check now honours it as well.
+
+Smaller ones: a token is no longer passed on when a notification or profiling server
+redirects; a folder or naming template with `..` or a command character is refused
+wherever it comes from; a looping automation can't queue up hundreds of tray presses; and
+the jobs that build releases can no longer publish or sign them.
+
 **Root never runs code the web service could have written.** Until now the in-app
 updater replaced `/opt/riparr` itself, as the unprivileged service account, and then
 asked a root unit to install the systemd units and helper scripts from the tree it had

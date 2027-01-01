@@ -62,7 +62,7 @@ import urllib.error
 import urllib.parse
 import urllib.request
 
-from . import __version__, db, platform as P, system as SY
+from . import __version__, db, notify as NT, platform as P, system as SY
 
 log = SY.component("Profiling")
 
@@ -431,7 +431,7 @@ class Uploader:
         # replaced whole rather than leaving "Basic ***" around a fragment.
         creds = [x for x in ("Basic " + auth, auth, self.token) if x]
         try:
-            with urllib.request.urlopen(req, timeout=TIMEOUT) as r:
+            with NT.open_no_redirect(req, timeout=TIMEOUT) as r:
                 return True, "HTTP %d" % r.status
         except urllib.error.HTTPError as e:
             # Read well past the 200 characters shown, so that a credential which starts

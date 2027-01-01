@@ -126,7 +126,7 @@ SSH into the board and run:
 
 ```sh
 sudo apt-get update && sudo apt-get install -y git
-git clone https://github.com/jackharvest/riparr
+git clone https://github.com/cdower/riparr
 cd riparr
 sudo bash tools/install.sh
 ```

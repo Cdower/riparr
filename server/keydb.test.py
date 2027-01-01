@@ -56,7 +56,7 @@ opener = urllib.request.build_opener(
     urllib.request.HTTPCookieProcessor(http.cookiejar.CookieJar()))
 
 
-def call(method, path, body=None, who=opener, headers=None):
+def call(method, path, body=None, who=opener, headers=None, hung_up=413):
     req = urllib.request.Request(base + path, data=body, method=method,
                                  headers={"X-Riparr-Request": "1", **(headers or {})})
     try:
@@ -65,7 +65,7 @@ def call(method, path, body=None, who=opener, headers=None):
     except urllib.error.HTTPError as e:
         return e.code, json.loads(e.read() or b"null")
     except urllib.error.URLError:
-        return 413, {}           # it hung up before all of it was sent, which is a no
+        return hung_up, {}       # before all of it was sent, which is a no of its kind
 
 
 DISC = "0x%040X = A Film (A Film) | D | 2020-01-01 | V | 0x%s | ; MKBv0\n"
@@ -125,11 +125,7 @@ def pieces():
         yield GOOD
 
 
-try:
-    code = call("PUT", URL, pieces())[0]
-except urllib.error.URLError:
-    code = 400                   # it hung up before all of it was sent
-check("too big, and not saying so", code, 400)
+check("too big, and not saying so", call("PUT", URL, pieces(), hung_up=400)[0], 400)
 keydb.MAX_BYTES = had
 had, keydb.ROOM_LEFT = keydb.ROOM_LEFT, 2 ** 60
 check("no room on the card", "room" in call("PUT", URL, GOOD)[1]["detail"], True)

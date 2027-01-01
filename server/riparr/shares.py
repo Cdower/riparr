@@ -88,6 +88,25 @@ class BadPath(ValueError):
     """A share or folder that cannot be turned into somewhere to write."""
 
 
+_UNSAFE = re.compile(r'[;"*?\x00-\x1f\x7f]')
+
+
+def _q(path):
+    """`path` as one quoted argument inside an `smbclient -c` string, or BadPath.
+
+    smbclient splits that string at every `;` *before* it looks at quotes, so quoting
+    does not contain one: a disc called `a;deltree Movies` would have been two commands.
+    `*` and `?` are masks to `del` and `ls`. Names are cleaned long before they get here
+    (rip.sanitise, music.copy_data_disc); this is the check that nothing was missed, and
+    it refuses rather than repairs, because a path changed here is no longer the path
+    the job recorded.
+    """
+    if _UNSAFE.search(path):
+        raise BadPath("%r can't be used on a network share: a name there can't contain "
+                      "; \" * ? or control characters." % path)
+    return '"%s"' % path
+
+
 def normalise(share, path=""):
     r"""Turn whatever somebody typed into (share, folder) that smbclient can use.
 
@@ -226,6 +245,7 @@ def test_write(host, share, path, username="", password=""):
         share, path = CT.split(path.split("/") if path else [])
         return CT.test_write(P.LIBRARY_MOUNT, share, path)
     share, path = normalise(share, path)
+    _q(path)                              # refused here, before anything is written
     token = "riparr-write-test-%d" % int(time.time())
     body = "Riparr write test. Safe to delete.\n%s\n" % token
 
@@ -267,11 +287,11 @@ def test_write(host, share, path, username="", password=""):
             walk, cmds = "", []
             for seg in remote_dir.split("/"):
                 walk = "%s/%s" % (walk, seg) if walk else seg
-                cmds.append('mkdir "%s"' % walk)
+                cmds.append("mkdir %s" % _q(walk))
             subprocess.run(base + [";".join(cmds)],
                            capture_output=True, text=True, timeout=45)
 
-        p = subprocess.run(base + ['put "%s" "%s"' % (local, remote)],
+        p = subprocess.run(base + ["put %s %s" % (_q(local), _q(remote))],
                            capture_output=True, text=True, timeout=45)
         if p.returncode != 0:
             return {"ok": False, "stage": "write",
@@ -279,7 +299,7 @@ def test_write(host, share, path, username="", password=""):
                                       username)}
 
         back = local + ".back"
-        p = subprocess.run(base + ['get "%s" "%s"' % (remote, back)],
+        p = subprocess.run(base + ["get %s %s" % (_q(remote), _q(back))],
                            capture_output=True, text=True, timeout=45)
         if p.returncode != 0:
             return {"ok": False, "stage": "readback",
@@ -287,7 +307,7 @@ def test_write(host, share, path, username="", password=""):
                                       username)}
         verified = os.path.exists(back) and open(back).read() == body
 
-        subprocess.run(base + ['del "%s"' % remote], capture_output=True, timeout=30)
+        subprocess.run(base + ["del %s" % _q(remote)], capture_output=True, timeout=30)
         for f in (local, back):
             try:
                 os.unlink(f)
@@ -480,7 +500,7 @@ class Transport:
         cmds = []
         for part in parts:
             path = "%s/%s" % (path, part) if path else part
-            cmds.append('mkdir "%s"' % path)
+            cmds.append("mkdir %s" % _q(path))
         if cmds:
             self._run(";".join(cmds))
         return True
@@ -495,7 +515,7 @@ class Transport:
             p = _mock_path(self.host, self.share, self._remote(name))
             return os.path.getsize(p) if os.path.exists(p) else None
         remote = self._remote(name)
-        rc, out, _ = self._run('ls "%s"' % remote, timeout=45)
+        rc, out, _ = self._run("ls %s" % _q(remote), timeout=45)
         if rc != 0:
             return None
         base = remote.split("/")[-1]
@@ -535,6 +555,7 @@ class Transport:
                     p = os.path.join(d, f)
                     out[os.path.relpath(p, base).replace(os.sep, "/")] = os.path.getsize(p)
             return out
+        _q(remote)                        # the one `*` below is ours, not the disc's
         rc, text, _ = self._run('recurse ON; ls "%s/*"' % remote, timeout=300)
         if rc != 0:
             return {}
@@ -564,6 +585,7 @@ class Transport:
         """
         total = os.path.getsize(local_path)
         remote = self._remote(name)
+        _q(remote)                        # before its folder is made, not after
         self.mkdirs(os.path.dirname(name) or "")
 
         stop = threading.Event()
@@ -598,7 +620,7 @@ class Transport:
 
             if cancel is not None and cancel.is_set():
                 return {"ok": False, "error": "Cancelled"}
-            rc, out, err = self._run('put "%s" "%s"' % (local_path, remote),
+            rc, out, err = self._put(local_path, remote,
                                      timeout=max(600, int(total / (200 * 1024)) + 600),
                                      cancel=cancel)
             if cancel is not None and cancel.is_set():
@@ -615,6 +637,22 @@ class Transport:
         finally:
             stop.set()
 
+    def _put(self, local_path, remote, timeout, cancel):
+        """`put`, for a file whose own name may be one smbclient cannot be given.
+
+        MakeMKV names its output after the disc, so the staged file can carry a `;` even
+        though the name it is filed under never does. It is sent through a link with a
+        name of ours rather than refused for a name nobody will ever see.
+        """
+        if not _UNSAFE.search(local_path):
+            return self._run("put %s %s" % (_q(local_path), _q(remote)),
+                             timeout=timeout, cancel=cancel)
+        with tempfile.TemporaryDirectory(prefix="riparr-put-") as d:
+            link = os.path.join(d, "file")
+            os.symlink(os.path.abspath(local_path), link)
+            return self._run("put %s %s" % (_q(link), _q(remote)),
+                             timeout=timeout, cancel=cancel)
+
     def fetch(self, name, local_path):
         if P.MOCK:
             src = _mock_path(self.host, self.share, self._remote(name))
@@ -623,7 +661,7 @@ class Transport:
             with open(src, "rb") as a, open(local_path, "wb") as b:
                 b.write(a.read())
             return {"ok": True}
-        rc, out, err = self._run('get "%s" "%s"' % (self._remote(name), local_path),
+        rc, out, err = self._run("get %s %s" % (_q(self._remote(name)), _q(local_path)),
                                  timeout=1800)
         if rc != 0:
             return {"ok": False, "error": _clean(err or out)}
@@ -635,7 +673,7 @@ class Transport:
             if os.path.exists(p):
                 os.unlink(p)
             return True
-        self._run('del "%s"' % self._remote(name), timeout=60)
+        self._run("del %s" % _q(self._remote(name)), timeout=60)
         return True
 
     def reachable(self):

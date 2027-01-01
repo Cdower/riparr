@@ -55,7 +55,6 @@ import functools
 import hashlib
 import json
 import os
-import queue
 import ssl
 import threading
 import time
@@ -75,7 +74,12 @@ JOB_STATES = ["idle"] + db.ACTIVE_STATES + ["done", "failed"]
 
 _stop = threading.Event()
 _wake = threading.Event()
-_cmds = queue.Queue()
+# The latest command for each topic, waiting for the next tick. Not a queue: only two
+# topics are subscribed to, and five hundred presses of Eject from a looping automation
+# are one press, not five hundred trips of the tray.
+_cmds = {}
+_cmds_lock = threading.Lock()
+MAX_COMMAND = 64            # bytes; "ON" and "OFF" are the whole vocabulary
 _thread = None
 # What main.py lends this module, so it does not have to import main to ask whether
 # Auto Rip is ready: autorip_state(mk=, share=, drives=, cap=) -- handed what this module
@@ -213,10 +217,11 @@ def _connect(cfg):
         _S.error = "Couldn't reach %s:%d" % (cfg["host"], cfg["port"])
 
     def on_message(client, userdata, msg):
-        if msg.retain:
+        if msg.retain or len(msg.payload) > MAX_COMMAND:
             return
-        _cmds.put((msg.topic[len(cfg["base"]) + 1:],
-                   msg.payload.decode("utf-8", "replace").strip()))
+        with _cmds_lock:
+            _cmds[msg.topic[len(cfg["base"]) + 1:]] = (
+                msg.payload.decode("utf-8", "replace").strip())
         _wake.set()
 
     c.on_connect, c.on_disconnect = on_connect, on_disconnect
@@ -636,22 +641,28 @@ def _handle(topic, payload):
 
 # ─────────────────────────────── the thread ───────────────────────────────
 
+def _take_commands():
+    with _cmds_lock:
+        out = dict(_cmds)
+        _cmds.clear()
+    return out
+
+
 def _tick():
     cfg = _config()
     if cfg != _S.cfg:
         _leaving(cfg)
         _disconnect()
         _S.cfg, _S.error = cfg, None
-        while not _cmds.empty():
-            _cmds.get_nowait()
+        _take_commands()                  # meant for the old broker
         if cfg["enabled"]:
             _connect(cfg)
     if not _S.client or not _S.connected:
         return
 
     acted = False
-    while not _cmds.empty():
-        _handle(*_cmds.get_nowait())
+    for topic, payload in _take_commands().items():
+        _handle(topic, payload)
         acted = True
 
     # Just (re)connected, and not yet published in full for this connection. Marked

@@ -1037,6 +1037,8 @@ def _write_conf(path, name, value):
             with open(path) as f:
                 lines = f.read().splitlines()
         out = [l for l in lines if not re.match(r"\s*%s\s*=" % re.escape(name), l)]
+        if re.search(r"[\x00-\x1f]", value or ""):
+            raise ValueError("a settings.conf value can't contain a line break")
         if value:
             out.append('%s = "%s"' % (name, value.replace('\\', '\\\\')
                                       .replace('"', '\\"')))
