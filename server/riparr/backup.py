@@ -142,11 +142,6 @@ def make_iso(folder, out, family, label, cancel_ev, on_progress=None, log=None):
     try:
         while proc.poll() is None:
             if cancel_ev.is_set():
-                proc.terminate()
-                try:
-                    proc.wait(timeout=15)
-                except subprocess.TimeoutExpired:
-                    proc.kill()
                 raise BackupCancelled()
             time.sleep(POLL)
             try:
@@ -158,8 +153,7 @@ def make_iso(folder, out, family, label, cancel_ev, on_progress=None, log=None):
                 el = time.time() - started
                 on_progress(done, int(el / frac - el) if frac > 0.02 else None)
     finally:
-        if proc.poll() is None:
-            proc.kill()
+        P.stop_process(proc)
     text = _read(logpath)
     try:
         os.remove(logpath)
@@ -341,6 +335,11 @@ _PRGC = re.compile(r'^PRGC:\d+,\d+,"(.*)"')
 _MSG = re.compile(r'^MSG:\d+,\d+,\d+,"(.*?)"')
 
 
+# Neither a byte nor a word in this long is a drive that has wedged, not a slow disc:
+# decrypting is quiet for minutes, and a bad patch for a few more.
+STALL_SECONDS = 30 * 60
+
+
 def run(family, device, dest, cancel_ev, total_bytes=0, on_progress=None,
         on_first_byte=None, log=None):
     """Back the disc up into `<dest>/disc`. Returns (folder, warning or None).
@@ -366,17 +365,20 @@ def run(family, device, dest, cancel_ev, total_bytes=0, on_progress=None,
         proc = subprocess.Popen(cmd, stdout=out, stderr=subprocess.STDOUT,
                                 stdin=subprocess.DEVNULL)
     started, first_at = time.time(), None
+    life, alive_at = None, time.monotonic()
     try:
         while proc.poll() is None:
             if cancel_ev.is_set():
-                proc.terminate()
-                try:
-                    proc.wait(timeout=15)
-                except subprocess.TimeoutExpired:
-                    proc.kill()
                 raise BackupCancelled()
             time.sleep(POLL)
             done = tree_size(folder) if os.path.isdir(folder) else 0
+            # Anything written, to the folder or to the tool's own log, is a sign of life.
+            sign = (done, os.path.getsize(logpath))
+            if sign != life:
+                life, alive_at = sign, time.monotonic()
+            elif time.monotonic() - alive_at > STALL_SECONDS:
+                raise BackupFailed("The drive stopped answering partway through this disc. "
+                                   "Clean the disc and try again.")
             if done and first_at is None:
                 first_at = time.time()
                 if on_first_byte:
@@ -390,8 +392,7 @@ def run(family, device, dest, cancel_ev, total_bytes=0, on_progress=None,
                     eta = int(w / frac - w)
                 on_progress(shown, eta, _last_operation(logpath, family))
     finally:
-        if proc.poll() is None:
-            proc.kill()
+        P.stop_process(proc)
     rc = proc.returncode
     text = _read(logpath)
 

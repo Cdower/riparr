@@ -5089,14 +5089,16 @@ function wireContent(section, sub) {
     // never arrives or arrives from the previous run.
     const since = r.started || 0;
     show("", `Installing ${esc(r.version || "")}\u2026`);
+    let missed = 0;
     const poll = async () => {
       let st = null;
       try { st = (await api.get("/api/update/install")).state; }
       catch (e) {
-        // The service is being restarted onto the new version: that is the success
-        // path, and the box-back wait handles it.
-        showWaiting("Updated. Riparr is restarting\u2026");
-        waitForBoxBack({ startAfter: 2500 });
+        // The service is being restarted onto the new version. Keep asking: if that
+        // version doesn't start, the old one is put back and says so here.
+        if (++missed > 150) { waitForBoxBack({ startAfter: 0 }); return; }
+        showWaiting("Riparr is restarting\u2026");
+        setTimeout(poll, 2000);
         return;
       }
       if (!st || (st.at || 0) < since) { setTimeout(poll, 2000); return; }

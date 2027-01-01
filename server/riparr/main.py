@@ -2314,7 +2314,8 @@ def system_backup_download(name: str, user=Depends(require_user)):
 def system_backup_restore(name: str, user=Depends(require_user)):
     r = SY.restore_backup(name)
     if not r.get("ok"):
-        raise HTTPException(status_code=404, detail=r.get("error", "Restore failed"))
+        raise HTTPException(status_code=404 if r.get("missing") else 400,
+                            detail=r.get("error", "Restore failed"))
     return r
 
 

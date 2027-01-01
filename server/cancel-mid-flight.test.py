@@ -57,7 +57,7 @@ print("a cancel during the identify scan sticks")
 real_fingerprint = rip.fingerprint
 
 
-def fingerprint_then_cancel(drive, on_progress=None):
+def fingerprint_then_cancel(drive, on_progress=None, cancelled=None):
     # The scan is running; the user presses Cancel on the row that exists for it.
     job = db.active_job()
     ok, _ = rip.cancel(job["id"])
@@ -108,7 +108,7 @@ check("and reported the cancel", r.get("ok"), False)
 check("by name", r.get("error"), "Cancelled")
 commands = open(log_path).read().splitlines() if os.path.exists(log_path) else []
 check("the partial file was deleted from the share",
-      any(c.startswith('del "Movies/Film (2001)/Film (2001).mkv"') for c in commands), True)
+      any(c.startswith('del "Movies/Film (2001)/.Film (2001).mkv.riparr-part"') for c in commands), True)
 
 print("")
 shutil.rmtree(_tmp, ignore_errors=True)

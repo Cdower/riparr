@@ -332,8 +332,23 @@ def create_backup(kind="manual"):
     for s in payload["shares"]:
         s.pop("password", None)
 
-    with zipfile.ZipFile(path, "w", zipfile.ZIP_DEFLATED) as z:
-        z.writestr("riparr.json", json.dumps(payload, indent=2))
+    # Under a name backups() does not list until it is whole and on the card. A power cut
+    # used to leave half a zip as the newest backup, counted among the ones to keep.
+    part = path + ".part"
+    try:
+        with open(part, "wb") as f:
+            with zipfile.ZipFile(f, "w", zipfile.ZIP_DEFLATED) as z:
+                z.writestr("riparr.json", json.dumps(payload, indent=2))
+            f.flush()
+            os.fsync(f.fileno())
+        os.replace(part, path)
+    finally:
+        for old in glob.glob(os.path.join(BACKUP_DIR, "*.zip.part")):
+            try:
+                if old == part or os.path.getmtime(old) < time.time() - 3600:
+                    os.unlink(old)
+            except OSError:
+                pass
     _prune_backups()
     component("Backup").debug("Wrote %s (%d bytes)", name, os.path.getsize(path))
     return {"name": name, "size": os.path.getsize(path), "kind": kind}
@@ -373,7 +388,7 @@ def import_backup(filename, data):
             payload = json.loads(data.decode("utf-8"))
     except Exception as e:
         return {"ok": False, "error": "Not a Riparr backup (%s)" % e}
-    if not isinstance(payload.get("settings"), dict):
+    if not isinstance(payload, dict) or not isinstance(payload.get("settings"), dict):
         return {"ok": False, "error": "Not a Riparr backup: no settings in it"}
     return _apply(payload, filename)
 
@@ -381,10 +396,17 @@ def import_backup(filename, data):
 def restore_backup(name):
     path = backup_path(name)
     if not path:
-        return {"ok": False, "error": "No such backup"}
-    with zipfile.ZipFile(path) as z:
-        payload = json.loads(z.read("riparr.json"))
-    return _apply(payload, name)
+        return {"ok": False, "missing": True, "error": "No such backup"}
+    try:
+        with open(path, "rb") as f:
+            data = f.read()
+    except OSError as e:
+        return {"ok": False, "error": "This backup can't be read (%s)." % e}
+    r = import_backup(name, data)
+    if not r.get("ok"):
+        component("Backup").error("%s is damaged: %s", name, r.get("error"))
+        r["error"] = "This backup is damaged, so nothing was restored. Try an older one."
+    return r
 
 
 def _apply(payload, name):

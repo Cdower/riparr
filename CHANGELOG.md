@@ -36,6 +36,33 @@ missed, and links on a data CD are thrown away instead of followed.
 forked from, whose releases this version's installer refuses. `RIPARR_REPO` still points
 a box somewhere else, and the update check now honours it as well.
 
+**A film appears in your library only when all of it is there.** An upload now goes up
+under a hidden name, its size is checked, and only then is it given its real one, so a
+media server can't index half a film and a power cut can't leave one behind. A NAS that
+won't take such a name is written to directly, as before.
+
+**A NAS that goes away is waited for.** If it drops in the middle of a film the rip stays
+on the card and is sent again when the NAS is back, instead of failing and needing Retry;
+after five drops on one film it does fail, and says the share keeps going away. A rip
+written straight to the library is no longer failed, or later deleted, because the box
+started up before the NAS did. And a restart in the middle of a transfer no longer files
+the same film a second time as "- DVD" with a warning about a different disc.
+
+**A bad disc can't stop the box ripping.** MakeMKV going silent, a drive that stops
+answering or a tray that never opens used to hold up every disc after it until a restart.
+Each is now given a limit: thirty minutes without a word or a byte for a read, thirty
+seconds for the tray. Cancel works during all of it, including while a disc is still being
+identified. A moment's database error no longer ends ripping or sending until a restart.
+
+**An update that doesn't start is taken back out.** After an update from the web page the
+box checks that the new version answers. If it never does, and the old one did, the old
+one is put back and the Updates page says so.
+
+Also: a failed backup, ISO or music rip no longer leaves its tens of gigabytes on the
+card; pressing Rip as Auto Rip starts no longer starts two jobs; settings backups are
+written whole or not at all, and a damaged one says so; and a scratched data CD can't jam
+the tool that copies it.
+
 Smaller ones: a token is no longer passed on when a notification or profiling server
 redirects; a folder or naming template with `..` or a command character is refused
 wherever it comes from; a looping automation can't queue up hundreds of tray presses; and

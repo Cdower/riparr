@@ -69,7 +69,10 @@ check("an ordinary name is quoted", SH._q("Films/It's Mr. & Mrs. (2005)/a.mkv"),
 calls = os.path.join(_tmp, "calls")
 fake = os.path.join(_tmp, "smbclient")
 with open(fake, "w") as f:
-    f.write('#!/bin/sh\nfor a; do last=$a; done\nprintf "%%s\\n" "$last" >> "%s"\n' % calls)
+    f.write('#!/bin/sh\nfor a; do last=$a; done\nprintf "%%s\\n" "$last" >> "%s"\n'
+            # Every file it is asked about is there and empty, like the one being sent.
+            'case $last in ls*) n=${last##*/}; printf "  %%s  A  0  Thu Jan  1 00:00:00 2026\\n"'
+            ' "${n%%\\"*}";; esac\n' % calls)
 os.chmod(fake, 0o755)
 was, P.MOCK, SH.SMBCLIENT = P.MOCK, False, fake
 t = SH.Transport({"host": "nas", "path": "Media/Films"})
@@ -85,9 +88,12 @@ check("a write test refuses such a folder",
       bool(raises(SH.BadPath, SH.test_write, "nas", "Media", "a;b")), True)
 check("a staged file with a ; in its own name still goes", t.put(src, "a.mkv")["ok"], True)
 with open(calls) as f:
-    sent = [line for line in f.read().splitlines() if line.startswith("put ")]
+    said = f.read().splitlines()
+sent = [line for line in said if line.startswith("put ")]
 check("through a name of ours", [";" in line for line in sent], [False])
-check("to the name it was filed under", sent[0].endswith('"Films/a.mkv"'), True)
+check("to a hidden name", sent[0].endswith('"Films/.a.mkv.riparr-part"'), True)
+check("then given the name it was filed under",
+      'rename "Films/.a.mkv.riparr-part" "Films/a.mkv" -f' in said, True)
 P.MOCK, SH.SMBCLIENT = was, "smbclient"
 
 print("a data disc leaves plain files with plain names")

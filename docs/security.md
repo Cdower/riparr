@@ -111,6 +111,8 @@ The service's whole say in an update is the tag. Root then:
 6. points `/opt/riparr/current` at it with a rename, keeps the previous release for
    `riparr-update.sh --rollback`, runs `apply-system.sh` from the verified tree, and
    restarts the service.
+7. asks the new version for a page until it answers. If it never does, and the old one
+   was answering before, goes back to the old one, once.
 
 Failure anywhere before step 6 leaves the running release untouched. The level reached
 is recorded in `/run/riparr-status/update.state` and shown on the Updates page.

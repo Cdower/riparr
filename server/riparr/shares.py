@@ -412,6 +412,20 @@ def _mock_path(host, share, remote):
     return p
 
 
+PART = ".riparr-part"       # a hidden name, for a file that is still on its way
+
+# smbclient says this when the remote file could not be created at all.
+_NOT_OPENED = re.compile(r"NT_STATUS_\w+ opening remote file")
+# What a share that has gone away looks like, as opposed to one that said no.
+_GONE = re.compile(r"CONNECTION_(?:DISCONNECTED|RESET|REFUSED|ABORTED)|IO_TIMEOUT|"
+                   r"HOST_UNREACHABLE|NETWORK_UNREACHABLE|NETWORK_NAME_DELETED|"
+                   r"UNEXPECTED_NETWORK_ERROR|BAD_NETWORK_NAME|did not respond")
+
+
+def _gone_away(error):
+    return bool(_GONE.search(error or ""))
+
+
 class Transport:
     """One share, opened once, used for the length of a transfer.
 
@@ -576,7 +590,13 @@ class Transport:
         return out
 
     def put(self, local_path, name, progress=None, cancel=None, poll=4.0):
-        """Upload a whole file, reporting progress by watching it grow.
+        """Upload a whole file under a hidden name, check its size, then rename it.
+
+        A film that is half there must never carry the film's name: a media server
+        indexes it, somebody plays it, and after a power cut nothing on the share says
+        it is not the real one. So the name appears only once every byte is known to
+        have arrived. Any failure leaves the library as it was. `dropped` in the answer
+        says the share went away rather than refused; rip._share_dropped reads it.
 
         `progress(bytes_sent, bytes_total)` is called from a watcher thread roughly
         every `poll` seconds. Without it the queue shows a bar that does not move for
@@ -586,56 +606,105 @@ class Transport:
         total = os.path.getsize(local_path)
         remote = self._remote(name)
         _q(remote)                        # before its folder is made, not after
-        self.mkdirs(os.path.dirname(name) or "")
+        folder, _, leaf = name.rpartition("/")
+        part = "%s.%s%s" % (folder + "/" if folder else "", leaf, PART)
+        self.mkdirs(folder)
+        if cancel is not None and cancel.is_set():
+            return {"ok": False, "error": "Cancelled"}
 
         stop = threading.Event()
+        growing = [part]                  # the name to watch: see the fallback below
 
         def watch():
             while not stop.wait(poll):
                 try:
-                    n = self.size(name)
+                    n = self.size(growing[0])
                 except Exception:
                     continue
-                if n is not None and progress:
+                if n is not None and progress and not stop.is_set():
                     progress(min(n, total), total)
 
         watcher = threading.Thread(target=watch, name="riparr-put-watch", daemon=True)
         watcher.start()
         try:
-            if P.MOCK:
-                dest = _mock_path(self.host, self.share, remote)
-                with open(local_path, "rb") as src, open(dest, "wb") as out:
-                    while True:
-                        if cancel is not None and cancel.is_set():
-                            return {"ok": False, "error": "Cancelled"}
-                        chunk = src.read(1 << 20)
-                        if not chunk:
-                            break
-                        out.write(chunk)
-                        out.flush()
-                        time.sleep(0.02)      # a visible, unhurried mock transfer
-                if progress:
-                    progress(total, total)
-                return {"ok": True, "bytes": total, "target": self.describe(name)}
-
-            if cancel is not None and cancel.is_set():
-                return {"ok": False, "error": "Cancelled"}
-            rc, out, err = self._put(local_path, remote,
-                                     timeout=max(600, int(total / (200 * 1024)) + 600),
-                                     cancel=cancel)
-            if cancel is not None and cancel.is_set():
-                # smbclient was killed mid-write, so a truncated file with the film's
-                # name is on the share. Left there it is what somebody browsing the
-                # library opens, and what _avoid_clobbering steps around next time.
-                self.delete(name)
-                return {"ok": False, "error": "Cancelled"}
-            if rc != 0:
-                return {"ok": False, "error": _clean(err or out)}
-            if progress:
-                progress(total, total)
-            return {"ok": True, "bytes": total, "target": self.describe(name)}
+            error = self._send(local_path, part, total, cancel)
+            if error and _NOT_OPENED.search(error):
+                # Some NASes refuse names that start with a dot, or ones this long. The
+                # file was never created, so nothing has been spent: send it under its
+                # own name, as every version before this one did.
+                growing[0] = name
+                error = self._send(local_path, name, total, cancel)
+            elif not error:
+                error = self._rename(part, name)
+                if error and not _gone_away(error):
+                    # A share that lets a file be made and not renamed. The name has to
+                    # be written directly or not at all.
+                    self.delete(part)
+                    growing[0] = name
+                    error = self._send(local_path, name, total, cancel)
         finally:
             stop.set()
+            # Joined, so that a last report cannot land after the caller has moved the
+            # job on. Bounded, because the report it is in may be asking a dead share.
+            watcher.join(timeout=2)
+        if cancel is not None and cancel.is_set():
+            return {"ok": False, "error": "Cancelled"}
+        if error:
+            return {"ok": False, "error": _clean(error), "dropped": _gone_away(error)}
+        if progress:
+            progress(total, total)
+        return {"ok": True, "bytes": total, "target": self.describe(name)}
+
+    def _send(self, local_path, name, total, cancel):
+        """Write one file to `name` and check it arrived whole. None, or what went wrong
+        -- with nothing of it left behind, as far as the share will still listen."""
+        if P.MOCK:
+            error = self._mock_send(local_path, name, cancel)
+        else:
+            rc, out, err = self._put(local_path, self._remote(name),
+                                     timeout=max(600, int(total / (200 * 1024)) + 600),
+                                     cancel=cancel)
+            error = (err or out or "smbclient exited with %s" % rc) if rc != 0 else None
+        if not error:
+            got = self.size(name)
+            if got == total:
+                return None
+            error = ("The share has %s of %d bytes." % (got, total) if got is not None
+                     else "The share did not respond when asked what had arrived.")
+        if not _NOT_OPENED.search(error):
+            self.delete(name)
+        return error
+
+    def _rename(self, part, name):
+        """Give a finished upload its name, replacing what is there (that is Re-rip)."""
+        if P.MOCK:
+            a, b = (_mock_path(self.host, self.share, self._remote(n)) for n in (part, name))
+            os.replace(a, b)
+            return None
+        cmd = "rename %s %s" % (_q(self._remote(part)), _q(self._remote(name)))
+        rc, out, err = self._run(cmd + " -f")
+        if rc == 0:
+            return None
+        if _gone_away(err or out):
+            return err or out
+        # Older servers have no replace-on-rename, so the old file goes first. It is the
+        # one that was about to be overwritten, and the new one is already whole.
+        self.delete(name)
+        rc, out, err = self._run(cmd)
+        return None if rc == 0 else (err or out or "The share would not rename the file.")
+
+    def _mock_send(self, local_path, name, cancel):
+        dest = _mock_path(self.host, self.share, self._remote(name))
+        with open(local_path, "rb") as src, open(dest, "wb") as out:
+            while True:
+                if cancel is not None and cancel.is_set():
+                    return "Cancelled"
+                chunk = src.read(1 << 20)
+                if not chunk:
+                    return None
+                out.write(chunk)
+                out.flush()
+                time.sleep(0.02)          # a visible, unhurried mock transfer
 
     def _put(self, local_path, remote, timeout, cancel):
         """`put`, for a file whose own name may be one smbclient cannot be given.

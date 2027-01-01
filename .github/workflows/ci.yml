@@ -280,6 +280,15 @@ jobs:
         run: |
           python server/cancel-mid-flight.test.py
 
+      # A NAS that drops mid-upload, a drive that goes quiet, a database that won't take
+      # a write: none may lose a rip, file it twice or stop the box ripping. Uploads run
+      # against a real Samba server too, since rename and replace are its to decide.
+      - name: A rip outlives the NAS, the drive and a restart
+        run: |
+          sudo apt-get install -y -qq --no-install-recommends samba smbclient >/dev/null
+          sudo systemctl disable --now smbd nmbd 2>/dev/null || true
+          sudo server/.venv/bin/python server/stability.test.py
+
       # A disc's identity: its titles, or for a data disc its size. A scan that fails,
       # or that had no MakeMKV to scan with, is refused rather than hashed from the label.
       - name: A disc is known by what is on it

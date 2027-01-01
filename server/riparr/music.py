@@ -46,6 +46,7 @@ import re
 import shutil
 import stat
 import subprocess
+import tempfile
 import threading
 import time
 import urllib.error
@@ -1062,19 +1063,31 @@ def copy_data_disc(device, dest, cancel, on_progress=None, total=0):
     if not binary:
         raise MusicFailed("bsdtar isn't installed, so data discs can't be read.")
     os.makedirs(dest, exist_ok=True)
-    proc = subprocess.Popen([binary, "-xf", device, "-C", dest, "--no-same-owner",
-                             "--no-same-permissions"],
-                            stdout=subprocess.DEVNULL, stderr=subprocess.PIPE, text=True,
-                            errors="replace")
-    while proc.poll() is None:
-        if cancel.is_set():
-            proc.terminate()
-            proc.wait()
-            raise MusicCancelled()
-        if on_progress and total:
-            on_progress(min(_tree_bytes(dest), total), total)
-        time.sleep(1)
-    err = (proc.stderr.read() or "").strip() if proc.stderr else ""
+    # To a file, not a pipe: nothing reads it until the end, and a scratched disc can
+    # complain more than a pipe holds, which would stop bsdtar for good.
+    with tempfile.TemporaryFile() as complaints:
+        proc = subprocess.Popen([binary, "-xf", device, "-C", dest, "--no-same-owner",
+                                 "--no-same-permissions"],
+                                stdout=subprocess.DEVNULL, stderr=complaints)
+        size, moved = 0, time.monotonic()
+        try:
+            while proc.poll() is None:
+                if cancel.is_set():
+                    raise MusicCancelled()
+                now = _tree_bytes(dest)
+                if now != size:
+                    size, moved = now, time.monotonic()
+                elif time.monotonic() - moved > STALL_SECONDS:
+                    raise MusicFailed("The drive stopped answering partway through this "
+                                      "disc. Clean the disc and try again.")
+                if on_progress and total:
+                    on_progress(min(size, total), total)
+                time.sleep(1)
+        finally:
+            P.stop_process(proc)
+        complaints.seek(0, os.SEEK_END)
+        complaints.seek(max(0, complaints.tell() - 2000))
+        err = complaints.read().decode("utf-8", "replace").strip()
     _make_safe(dest)
     kept = []
     music_dirs = set()

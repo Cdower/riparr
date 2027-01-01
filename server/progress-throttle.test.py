@@ -56,7 +56,13 @@ class FakeProc:
     def wait(self, timeout=None):
         return 0
 
+    def poll(self):
+        return 0
+
     def terminate(self):
+        pass
+
+    def kill(self):
         pass
 
 

@@ -86,9 +86,9 @@ job = new_job("PARKED_S02_D01")
 _identify = rip._identify
 
 
-def identify_then_press(j, s):
+def identify_then_press(j, s, cancelled=None):
     # The press arrives while the rip is under way, as it does on the box.
-    out = _identify(j, s)
+    out = _identify(j, s, cancelled)
     power.request("double")
     return out
 

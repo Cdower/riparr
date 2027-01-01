@@ -1166,12 +1166,11 @@ def close_tray(device="/dev/sr0", wait=25):
     if MOCK:
         return True, "Tray closed (simulated)"
     try:
-        p = subprocess.run(["eject", "-t", device], capture_output=True, text=True)
+        rc, said = _eject_tool("-t", device)
     except OSError as e:
         return False, "Riparr could not close the tray (%s)." % e
-    if p.returncode != 0:
-        return False, ((p.stderr or p.stdout).strip()
-                       or "The drive would not pull the tray in.")
+    if rc != 0:
+        return False, said or "The drive would not pull the tray in."
     if not wait:
         return True, "Tray closed."
     # Closing returns long before the disc is readable -- a DVD takes 15-25 s to spin
@@ -1251,20 +1250,54 @@ def duplicate_signal(device="/dev/sr0", mode="flash", stopped=lambda: False, mov
     return {"ok": True, "message": " ".join(x for x in out if x)}
 
 
+def stop_process(proc, grace=15):
+    """Terminate, then kill, then give up on a child: True once it is gone.
+
+    Every wait has a limit. A process stuck in the kernel on a drive that has stopped
+    answering does not die of SIGKILL either, and waiting for it was how one bad disc
+    could stop the box ripping until somebody restarted it.
+    """
+    for end, wait in ((proc.terminate, grace), (proc.kill, 10)):
+        if proc.poll() is not None:
+            return True
+        try:
+            end()
+            proc.wait(timeout=wait)
+        except (subprocess.TimeoutExpired, OSError):
+            continue
+    return proc.poll() is not None
+
+
+TRAY_TIMEOUT = 30
+
+
+def _eject_tool(*args):
+    """Run `eject`, for as long as a tray can take. (exit status or None, what it said)."""
+    proc = subprocess.Popen(["eject"] + list(args), stdout=subprocess.PIPE,
+                            stderr=subprocess.PIPE, text=True)
+    try:
+        out, err = proc.communicate(timeout=TRAY_TIMEOUT)
+    except subprocess.TimeoutExpired:
+        stop_process(proc, grace=2)
+        return None, "the drive did not answer"
+    return proc.returncode, (err or out).strip()
+
+
 def eject(device="/dev/sr0"):
     """Give the user their disc back. There is no physical button on the enclosure."""
     if MOCK:
         return {"ok": True, "message": "Tray ejected (simulated)"}
     try:
-        p = subprocess.run(["eject", device], capture_output=True, text=True)
+        rc, said = _eject_tool(device)
     except OSError as e:
         # Giving the disc back is a courtesy; it is never the point of the job. This
         # used to raise straight through the failure handler that called it, so a box
         # without /usr/bin/eject reported "No such file or directory: 'eject'" as the
         # reason a rip failed -- masking the real error entirely and costing a session.
         return {"ok": False, "message": "Riparr could not open the tray (%s)." % e}
-    return {"ok": p.returncode == 0,
-            "message": (p.stderr or p.stdout).strip() or "Tray ejected"}
+    if rc is None:
+        return {"ok": False, "message": "Riparr could not open the tray (%s)." % said}
+    return {"ok": rc == 0, "message": said or "Tray ejected"}
 
 
 def tray_open(device="/dev/sr0"):
