@@ -14,20 +14,23 @@ is a few lines of text, so there is no client library either.
 
 The library is the one thing that can be slow: a statvfs on a share whose NAS has gone
 away can block for minutes. It is asked on a thread of its own, one at a time, and a
-scrape waits `LIBRARY_WAIT` for it and then reports the library as unavailable, which
-by then is the truth.
+check gets `LIBRARY_WAIT` to answer before the library is reported as unavailable. That is
+long enough for a NAS waking its disks and short enough for Prometheus's own 10 s
+timeout. It is counted from when the check began, so a dead NAS holds up one scrape, not
+every one.
 """
 import threading
+import time
 
 from . import __version__, db, platform as P, system as SY
 
 CONTENT_TYPE = "text/plain; version=0.0.4; charset=utf-8"
 CACHE_SECONDS = 10
-LIBRARY_WAIT = 1.0
+LIBRARY_WAIT = 5.0
 FAMILIES = ("dvd", "bluray", "uhd", "cd")
 
 _probe_lock = threading.Lock()
-_probe = None                 # (thread, answer dict) of the last library check
+_probe = None                 # (thread, answer dict, when to stop waiting)
 
 
 def _library():
@@ -38,10 +41,10 @@ def _library():
             answer = {}
             t = threading.Thread(target=lambda: answer.update(P.library_status()),
                                  name="riparr-metrics-library", daemon=True)
-            _probe = (t, answer)
+            _probe = (t, answer, time.monotonic() + LIBRARY_WAIT)
             t.start()
-        t, answer = _probe
-    t.join(LIBRARY_WAIT)
+        t, answer, deadline = _probe
+    t.join(max(0, deadline - time.monotonic()))
     return None if t.is_alive() else answer or None
 
 
