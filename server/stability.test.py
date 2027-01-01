@@ -321,6 +321,34 @@ row = db.get_job(job["id"])
 check("nor does it cost a film that has arrived",
       (row["state"], [x["state"] for x in rip.film_extras_of(row)], len(sent)),
       ("done", ["done", "failed", "done"], 3))
+check("and the one that is missing is named", "Bit 2" in (row["warning"] or ""), True)
+
+print("a file that arrived, was not checked, and then could not be sent again")
+shutil.rmtree(SH.MOCK_SHARE_ROOT, ignore_errors=True)
+bonus = staged(title="Twice", year=2001, disc_family="dvd")
+x = os.path.join(os.path.dirname(bonus["local_path"]), "x.mkv")
+shutil.copy(bonus["local_path"], x)
+db.update_job(bonus["id"], extras=[{"index": 1, "name": "Bit", "state": "ripped", "path": x}])
+show = season("Twice Show", extras=())
+for job in (bonus, show):
+    def away(job, *a):
+        rip._share_dropped(job, t, "x", {"dropped": True, "error": "gone"})
+
+    real_verify, rip._verify = rip._verify, away
+    SH.Transport.taken = lambda self, name: (no_answer(self, name) if "Bit" in name
+                                             else real_taken(self, name))
+    rip._send_one(db.get_job(job["id"]))
+    rip._verify, SH.Transport.taken = real_verify, real_taken
+    SH.Transport.put = lambda self, *a, **k: {"ok": False, "error": "gone", "dropped": True,
+                                              "untouched": True}
+    rip._send_one(db.get_job(job["id"]))
+    SH.Transport.put = real_put
+    rip._send_one(db.get_job(job["id"]))
+check("is still this job's own", ([db.get_job(x["id"])["state"] for x in (bonus, show)],
+      [x for x in listing() if "DVD" in x]), (["done", "done"], []))
+check("and the extras come along when the share is back",
+      [x for x in listing() if "Bit" in x],
+      ["nas/Media/Movies/Twice (2001)/Featurettes/Bit.mkv"])
 
 print("a share that can't say is not a share with nothing there")
 shutil.rmtree(SH.MOCK_SHARE_ROOT, ignore_errors=True)
@@ -388,6 +416,9 @@ rip.recover()
 db.set("rip_mode", "main")
 check("and says what the disc still owes", [w in (db.get_job(job["id"])["warning"] or "")
       for w in ("1 of its extras was not read", "not backed up")], [True, True])
+rip._add_warning(job["id"], "Another thing.")
+check("which a later warning doesn't replace",
+      "not backed up" in db.get_job(job["id"])["warning"], True)
 check("not thrown away", (db.get_job(job["id"])["state"], os.path.exists(job["local_path"])),
       ("transferring", True))
 db.update_job(job["id"], state="cancelled")
@@ -608,7 +639,8 @@ veto files = /.*/
     server = subprocess.Popen([smbd, "--foreground", "--no-process-group",
                                "--debug-stdout", "-s", conf],
                               start_new_session=True,      # it signals its whole group
-                              stdout=said, stderr=said)
+                              # It shuts down when a stdin that is a pipe is closed.
+                              stdin=subprocess.DEVNULL, stdout=said, stderr=said)
     P.MOCK, SH.SMBCLIENT = False, tool("smb", 'exec %s -p %d "$@"\n' % (shutil.which("smbclient"), port))
     try:
         t = SH.Transport({"host": "127.0.0.1", "path": "Media/Films"})

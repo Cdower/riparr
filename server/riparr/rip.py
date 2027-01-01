@@ -3320,8 +3320,19 @@ def _rip_film_extras(job, s, out_dir, cancel_ev):
     job["extras"] = extras
 
 
-def _file_film_extras(job, s, transport, name, kind="movie"):
+def _add_warning(job_id, text):
+    """Beside what the job already says, not instead of it."""
+    have = (db.get_job(job_id) or {}).get("warning") or ""
+    if text not in have:
+        db.update_job(job_id, warning=(have + " " + text).strip())
+
+
+def _file_film_extras(job, s, transport, name, kind="movie", last=False):
     """Put a film's ripped extras in `<film folder>/Featurettes/`. Never fails the film.
+
+    A share that goes away under one leaves it and the rest as they are: either the film's
+    own check notices too, and everything is sent again, or the film is fine and this is
+    called once more with `last`, after which what is missing is said on the job.
 
     Only when the film has a folder of its own. With a template that files every film
     loose in one folder, a Featurettes folder beside them would be everybody's, and Plex
@@ -3344,20 +3355,28 @@ def _file_film_extras(job, s, transport, name, kind="movie"):
         return
     root = _library_root(kind)
     for x in extras:
+        placed = _in_library(x["path"], kind)
         try:
-            rel = _free_extra_name(transport.taken, "%s/%s/%s.mkv" % (
+            # Direct mode can look for itself, and has to settle it now: the folder the
+            # extra is sitting in goes when the film is placed.
+            rel = _free_extra_name((lambda n: os.path.lexists(os.path.join(root, n)))
+                                   if placed else transport.taken, "%s/%s/%s.mkv" % (
                 film_dir, EXTRAS_FOLDER, sanitise(x.get("name") or "Extra")))
-            if _in_library(x["path"], kind):
+            if placed:
                 dest = os.path.join(root, rel)
                 os.makedirs(os.path.dirname(dest), exist_ok=True)
                 os.replace(x["path"], dest)
             else:
                 r = transport.put(x["path"], rel)
+                if r.get("dropped"):
+                    raise SH.NoAnswer(r.get("error"))
                 if not r.get("ok"):
                     raise OSError(r.get("error"))
             x["state"], x["remote_name"] = "done", rel
         except (OSError, SH.NoAnswer) as e:
-            # NoAnswer included: waiting for the share here would send the film again.
+            if isinstance(e, SH.NoAnswer) and not last:
+                log.warning("Job %d: the share went away under extra %s", job["id"], x["name"])
+                break
             x["state"], x["error"] = "failed", str(e)
             log.warning("Job %d: couldn't file extra %s: %s", job["id"], x["name"], e)
         for y in all_x:
@@ -3366,8 +3385,12 @@ def _file_film_extras(job, s, transport, name, kind="movie"):
         # Each as it lands, so a film that has to be sent again doesn't bring its extras
         # with it as "(2)".
         db.update_job(job["id"], extras=all_x)
-    log.info("Job %d: %d extra%s filed beside the film", job["id"], len(extras),
-             "" if len(extras) == 1 else "s")
+    filed = sum(x["state"] == "done" for x in extras)
+    log.info("Job %d: %d of %d extras filed beside the film", job["id"], filed, len(extras))
+    lost = [x["name"] for x in extras if x["state"] == "failed"]
+    if lost:
+        _add_warning(job["id"], "The film is in your library, but these extras couldn't be "
+                                "put beside it: %s." % ", ".join(lost))
 
 
 def scan_minlength():
@@ -3873,9 +3896,10 @@ def _transfer(job, s, local_path, cancel_ev):
     _wait_for_share(job, transport, title, cancel_ev)
 
     name, warning = _avoid_clobbering(transport, name, job, s)
+    before = _started_sending(job, name)
     if warning:
         log.warning("Job %d: %s", job["id"], warning)
-        db.update_job(job["id"], warning=warning)
+        _add_warning(job["id"], warning)
 
     total = os.path.getsize(local_path)
     db.stage_start(job["id"], "upload")
@@ -3899,8 +3923,9 @@ def _transfer(job, s, local_path, cancel_ev):
     if cancel_ev.is_set():
         raise Cancelled()
     if not r.get("ok"):
-        if r.get("untouched"):
-            db.update_job(job["id"], remote_name=None)     # not this job's after all
+        if r.get("untouched") and not before:
+            # Nothing of this job's is there, this time or any time before.
+            db.update_job(job["id"], remote_name=None)
         _share_dropped(job, transport, title, r)
         raise RipFailed("Couldn't write to your library: %s" % r.get("error"))
     _file_film_extras(job, s, transport, name, kind)
@@ -4001,7 +4026,7 @@ def _place_directly(job, s, local_path, name, transport, kind="movie"):
     name, warning = _avoid_clobbering(transport, name, job, s)
     if warning:
         log.warning("Job %d: %s", job["id"], warning)
-        db.update_job(job["id"], warning=warning)
+        _add_warning(job["id"], warning)
 
     # `name` is relative to the *configured library path*, which is
     # "SHARE/subdirectory" -- and the mount is only the share. Joining it to the mount
@@ -4127,7 +4152,8 @@ def _transfer_season(job, s, base, cancel_ev):
             # questions below.
             _wait_for_share(job, transport, job.get("title") or "A season", cancel_ev,
                             what="episodes")
-        if claimed and row.get("sending_as") == name:
+        before = bool(claimed) and row.get("sending_as") == name
+        if before:
             name = claimed
         else:
             row["sending_as"] = name
@@ -4178,8 +4204,8 @@ def _transfer_season(job, s, base, cancel_ev):
             if cancel_ev.is_set():
                 raise Cancelled()
             if not r.get("ok"):
-                if r.get("untouched"):
-                    row.pop("sending_to", None)            # not this job's after all
+                if r.get("untouched") and not before:
+                    row.pop("sending_to", None)      # nothing of this job's was ever there
                     db.update_job(job["id"], episode_plan=plan)
                 _share_dropped(job, transport, job.get("title") or "A season", r,
                                what="episodes")
@@ -4257,9 +4283,8 @@ def _verify(job, s, transport, name, local_path):
     if local_path.startswith(P.LIBRARY_MOUNT) and mode == "deep":
         log.info("Job %d: deep verification is not possible on a direct rip; "
                  "checking the size instead.", job["id"])
-        db.update_job(job["id"], warning="Written straight to your library, so there "
-                                         "is no second copy to hash. Riparr checked "
-                                         "the size instead.")
+        _add_warning(job["id"], "Written straight to your library, so there is no second "
+                                "copy to hash. Riparr checked the size instead.")
         mode = "quick"
 
     db.stage_start(job["id"], "verify")
@@ -5853,13 +5878,13 @@ def _say_what_was_left(job):
     if unread:
         left.append("%d of its extras %s not read"
                     % (len(unread), "was" if len(unread) == 1 else "were"))
-    if _settings().get("rip_mode") == BOTH and (job.get("output") or MKV) == MKV:
+    if (_settings().get("rip_mode") == BOTH and (job.get("output") or MKV) == MKV
+            and BACKUP not in _made(job.get("fingerprint") or "")):
         left.append("the whole disc was not backed up. Put it back in and Riparr makes "
                     "just the backup")
     if left:
-        db.update_job(job["id"], warning=" ".join(x for x in (
-            job.get("warning"), "The power went out after the film was read, so %s."
-            % ", and ".join(left)) if x))
+        _add_warning(job["id"], "The power went out after the film was read, so %s."
+                     % ", and ".join(left))
 
 
 def recover():
@@ -6189,6 +6214,7 @@ def _send_one(job):
         else:
             transport, name, local = _transfer(job, s, local, cancel_ev)
             _verify(job, s, transport, name, local)
+            _file_film_extras(job, s, transport, name, job.get("kind") or "movie", last=True)
         _finish(job, s, transport, name, local, sent_from_card=True)
     except Deferred:
         _insist(db.stage_end, job["id"])
