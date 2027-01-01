@@ -2,15 +2,14 @@
 GET /metrics: what the box is doing, in the Prometheus text format.
 
 Off unless RIPARR_METRICS_TOKEN is set, and then only for a scraper that sends it as a
-bearer token. It is a token of its own because a scraper cannot sign in, and because the
-one that reads numbers should not also open the API (RIPARR_AUTH_TOKEN).
+bearer token: a scraper cannot sign in, and one that reads numbers should not also hold
+the key to the API (RIPARR_AUTH_TOKEN).
 
 The box is a 1 GHz ARMv7 board with a rip to get on with, so this does not reuse
 /api/status, which shells out to `iw` and asks the drive what is in it. Everything here
-is a row count answered from an index, a median `db` already remembers, a statvfs or a
+is a row count answered from an index, a median over recent jobs, a statvfs or a
 directory listing: no subprocess, no command to the drive, no write to the card. The
-page is rendered at most once per `CACHE_SECONDS`, however many scrapers ask. The format
-is a few lines of text, so there is no client library either.
+page is rendered at most once per `CACHE_SECONDS`, however many scrapers ask.
 
 The library is the one thing that can be slow: a statvfs on a share whose NAS has gone
 away can block for minutes. It is asked on a thread of its own, one at a time, and a
@@ -22,19 +21,18 @@ every one.
 import threading
 import time
 
-from . import __version__, db, platform as P, system as SY
+from . import __version__, db, platform as P, rip as RIP, system as SY
 
 CONTENT_TYPE = "text/plain; version=0.0.4; charset=utf-8"
 CACHE_SECONDS = 10
 LIBRARY_WAIT = 5.0
-FAMILIES = ("dvd", "bluray", "uhd", "cd")
 
 _probe_lock = threading.Lock()
 _probe = None                 # (thread, answer dict, when to stop waiting)
 
 
 def _library():
-    """`P.library_status()`, or None when it does not answer in time."""
+    """`P.library_status()`, or {} when it does not answer in time."""
     global _probe
     with _probe_lock:
         if _probe is None or not _probe[0].is_alive():
@@ -45,7 +43,7 @@ def _library():
             t.start()
         t, answer, deadline = _probe
     t.join(max(0, deadline - time.monotonic()))
-    return None if t.is_alive() else answer or None
+    return {} if t.is_alive() else answer
 
 
 def _families():
@@ -57,7 +55,7 @@ def _families():
     yield ("riparr_jobs", "Jobs in the database, by state.",
            [({"state": s}, counts.get(s, 0)) for s in db.ACTIVE_STATES + db.FINAL_STATES])
 
-    typical = [(f, db.typical_job_seconds(kind=f)[0]) for f in FAMILIES]
+    typical = [(f, db.typical_job_seconds(kind=f)[0]) for f in RIP.DISC_WORD]
     yield ("riparr_rip_typical_duration_seconds",
            "Median start-to-finish time of the last 20 successful jobs, by kind of disc.",
            [({"disc": f}, s) for f, s in typical if s is not None])
@@ -72,8 +70,8 @@ def _families():
     lib = _library()
     yield ("riparr_library_available",
            "1 if the default library share is mounted, writable and answering.",
-           [({}, int(bool(lib and lib["mounted"])))])
-    if lib and lib["free_bytes"] is not None:
+           [({}, int(bool(lib.get("mounted"))))])
+    if lib.get("free_bytes") is not None:
         yield ("riparr_library_free_bytes", "Free space on the default library share.",
                [({}, lib["free_bytes"])])
 

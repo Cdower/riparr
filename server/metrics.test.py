@@ -4,6 +4,7 @@
 Run: python3 server/metrics.test.py
 """
 import asyncio, os, re, sys, tempfile, threading, time
+from unittest import mock
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 sys.path.insert(0, HERE)
@@ -102,8 +103,11 @@ db.update_job(bad, state="queued")
 check("a retried job leaves `failed`", scrape()['riparr_jobs{state="failed"}'], 0)
 
 print("the cost")
-plan = " ".join(r["detail"] for r in db.conn().execute(
-    "EXPLAIN QUERY PLAN SELECT state, COUNT(*) n FROM jobs GROUP BY state"))
+ran = []
+db.conn().set_trace_callback(ran.append)
+db.job_counts()
+db.conn().set_trace_callback(None)
+plan = " ".join(r["detail"] for r in db.conn().execute("EXPLAIN QUERY PLAN " + ran[0]))
 check("job counts never read the table itself", "COVERING INDEX" in plan, True)
 
 
@@ -111,17 +115,11 @@ def forbidden(*a, **k):
     raise AssertionError("a scrape must not do this")
 
 
-real = {n: getattr(P, n) for n in ("MOCK", "_run", "optical_drives", "_capabilities")}
-P.MOCK, P._run, P.optical_drives, P._capabilities = False, forbidden, forbidden, forbidden
-opened = P.OPT._open
-P.OPT._open = forbidden
-try:
+with (mock.patch.multiple(P, MOCK=False, _run=forbidden, optical_drives=forbidden,
+                          _capabilities=forbidden),
+      mock.patch.object(P.OPT, "_open", forbidden)):
     check("on real hardware: no subprocess, no command to the drive",
           "riparr_optical_drives" in scrape(), True)
-finally:
-    P.OPT._open = opened
-    for n, v in real.items():
-        setattr(P, n, v)
 
 asked = []
 counts = db.job_counts

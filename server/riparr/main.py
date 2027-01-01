@@ -252,7 +252,7 @@ def login(body: Login, response: Response):
     time.sleep(_login_delay())            # pay the accumulated cost before answering
     # The gate first, and counted like a wrong password: a guessing run against the
     # token pays the same escalating delay.
-    if WEB.gate_token() and not WEB.token_matches(body.token):
+    if WEB.gate_token() and not WEB.token_matches(body.token, WEB.gate_token()):
         _login_failed(body.username)
         raise HTTPException(status_code=401, detail="Wrong access token")
     if not db.verify_user(body.username, body.password):
@@ -354,7 +354,7 @@ def setup_user(body: SetupUser, response: Response):
         raise HTTPException(status_code=400, detail="An account already exists")
     # The same escalating delay a wrong password pays: before an account exists this
     # is the one open path that checks the token, and it must not be the fast one.
-    if WEB.gate_token() and not WEB.token_matches(body.token):
+    if WEB.gate_token() and not WEB.token_matches(body.token, WEB.gate_token()):
         time.sleep(_login_delay())
         _login_failed(body.username)
         raise HTTPException(status_code=401, detail="Wrong access token")

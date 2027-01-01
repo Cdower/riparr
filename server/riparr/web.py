@@ -90,9 +90,8 @@ def cookie_secure():
     return P.env_flag("RIPARR_COOKIE_SECURE", False)
 
 
-def token_matches(presented, want=None):
-    """Does this match the gate token, or `want` when another one is asked about?"""
-    want = gate_token() if want is None else want
+def token_matches(presented, want):
+    """Is this the token `want`? Never, when `want` is empty: that one is switched off."""
     if not want or not isinstance(presented, str):
         return False
     return hmac.compare_digest(presented.encode(), want.encode())
@@ -115,15 +114,10 @@ async def _reply(send, status, detail):
     await send({"type": "http.response.body", "body": body})
 
 
-def bearer_matches(auth, want=None):
-    """Is this Authorization header a bearer token that `token_matches`?"""
+def bearer_matches(auth, want):
+    """Does this Authorization header carry the token `want`?"""
     auth = auth or ""
     return auth.lower().startswith("bearer ") and token_matches(auth[7:].strip(), want)
-
-
-def _bearer_ok(headers):
-    """True when the request authenticates with the gate token in a bearer header."""
-    return bearer_matches(headers.get(b"authorization"))
 
 
 def _gate_cookie_ok(headers, verify):
@@ -200,7 +194,7 @@ class Edge:
         token = gate_token()
         bearer = False
         if api and (token or method in UNSAFE_METHODS):
-            bearer = _bearer_ok(headers)
+            bearer = bearer_matches(headers.get(b"authorization"), token)
         if token and api:
             scope["riparr.gate_ok"] = bearer or _gate_cookie_ok(headers, self.verify_gate)
             if not scope["riparr.gate_ok"] and path not in GATE_OPEN_PATHS:
