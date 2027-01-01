@@ -18,7 +18,7 @@ from itsdangerous import URLSafeTimedSerializer, BadSignature
 
 from . import (__version__, artwork as ART, backup as BK, db, drives as DRV, led as LED,
                music as MU,
-               makemkv as MK,
+               makemkv as MK, metrics as MET,
                notify as NT, platform as P, power as PWR, profiling as PROF, rip as RIP, shares as SH, system as SY,
                tv as TV, updater, web as WEB)
 
@@ -252,7 +252,7 @@ def login(body: Login, response: Response):
     time.sleep(_login_delay())            # pay the accumulated cost before answering
     # The gate first, and counted like a wrong password: a guessing run against the
     # token pays the same escalating delay.
-    if WEB.gate_token() and not WEB.token_matches(body.token):
+    if WEB.gate_token() and not WEB.token_matches(body.token, WEB.gate_token()):
         _login_failed(body.username)
         raise HTTPException(status_code=401, detail="Wrong access token")
     if not db.verify_user(body.username, body.password):
@@ -354,7 +354,7 @@ def setup_user(body: SetupUser, response: Response):
         raise HTTPException(status_code=400, detail="An account already exists")
     # The same escalating delay a wrong password pays: before an account exists this
     # is the one open path that checks the token, and it must not be the fast one.
-    if WEB.gate_token() and not WEB.token_matches(body.token):
+    if WEB.gate_token() and not WEB.token_matches(body.token, WEB.gate_token()):
         time.sleep(_login_delay())
         _login_failed(body.username)
         raise HTTPException(status_code=401, detail="Wrong access token")
@@ -2118,6 +2118,22 @@ def system_backup_delete(name: str, user=Depends(require_user)):
     if not SY.delete_backup(name):
         raise HTTPException(status_code=404, detail="No such backup")
     return {"ok": True}
+
+
+# ─────────────────────────────── metrics ───────────────────────────────
+
+@app.get("/metrics")
+def metrics(request: Request):
+    """For Prometheus. Outside /api because it answers to a token of its own, not to the
+    login or the gate: see riparr/metrics.py."""
+    want = WEB.metrics_token()
+    if not want:
+        raise HTTPException(status_code=404, detail="Metrics are off. Set "
+                            "RIPARR_METRICS_TOKEN in riparr.conf to turn them on.")
+    if not WEB.bearer_matches(request.headers.get("authorization"), want):
+        raise HTTPException(status_code=401, detail="Metrics need their bearer token.",
+                            headers={"WWW-Authenticate": "Bearer"})
+    return Response(MET.render(), headers={"Content-Type": MET.CONTENT_TYPE})
 
 
 # ─────────────────────────────── static ───────────────────────────────

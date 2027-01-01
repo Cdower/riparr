@@ -167,6 +167,8 @@ TLS) and a password change revokes them all. State-changing requests must come f
 page itself (origin check and a custom header) or carry the bearer token; every response
 carries a self-only Content-Security-Policy and the standard hardening headers; request
 bodies are capped. `RIPARR_AUTH_TOKEN` adds a second factor the whole API needs.
+`/metrics` is outside `/api` and outside both: it is a 404 unless `RIPARR_METRICS_TOKEN`
+is set, and then answers only to that bearer token, which opens nothing else.
 `riparr/web.py` has the details and `server/web-edge.test.py` the proof.
 
 ## Supply chain, in one place

@@ -884,6 +884,12 @@ def list_jobs(states=None, limit=50):
     return [dict(r) for r in conn().execute(q, args)]
 
 
+def job_counts():
+    """{state: how many jobs}, answered from the `jobs_state` index alone."""
+    return {r["state"]: r["n"] for r in conn().execute(
+        "SELECT state, COUNT(*) n FROM jobs GROUP BY state")}
+
+
 def list_discs(limit=200):
     return [dict(r) for r in conn().execute(
         "SELECT * FROM discs ORDER BY COALESCE(ripped_at,0) DESC LIMIT ?", (limit,))]

@@ -230,6 +230,10 @@ def _capabilities(device, vendor, model):
 _disc_cache = {}
 
 
+def _optical_nodes():
+    return sorted(_glob("/dev/sr*"))
+
+
 def optical_drives():
     """Every optical drive, what it can read, and what is in it right now.
 
@@ -249,7 +253,7 @@ def optical_drives():
     if MOCK:
         return _mock_drives()
     out = []
-    for dev in sorted(_glob("/dev/sr*")):
+    for dev in _optical_nodes():
         name = os.path.basename(dev)
         # The names are in sysfs; reading them saves showing a nameless drive.
         vendor = _read("/sys/block/%s/device/vendor" % name).strip()
@@ -284,6 +288,11 @@ def optical_drives():
             _disc_cache.pop(dev, None)
         out.append(d)
     return out
+
+
+def optical_drive_count():
+    """How many drives the kernel has, without opening any of them."""
+    return len(_mock_drives() if MOCK else _optical_nodes())
 
 
 def _identify_disc(dev):
