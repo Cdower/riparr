@@ -159,9 +159,9 @@ echo "an id that is not a number never reaches a path"
 # that root mounts a stranger's server over its own helpers.
 cp "$RIPARR_DB" "$T/evil.db"
 for f in -wal -shm; do [ -e "$RIPARR_DB$f" ] && cp "$RIPARR_DB$f" "$T/evil.db$f"; done
-"$PY" - "$T/evil.db" <<'PYEOF'
-import sqlite3, sys
-c = sqlite3.connect(sys.argv[1]); c.row_factory = sqlite3.Row
+( cd "$REPO/server" && RIPARR_DB="$T/evil.db" RIPARR_APPLIANCE=0 "$PY" - ) <<'PYEOF'
+from riparr import db
+c = db.conn()
 rows = [dict(r) for r in c.execute("SELECT * FROM shares")]
 c.execute("DROP TABLE shares")
 c.execute("CREATE TABLE shares (%s)" % ",".join(rows[0]))
