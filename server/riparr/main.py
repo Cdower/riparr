@@ -18,7 +18,7 @@ from itsdangerous import URLSafeTimedSerializer, BadSignature
 
 from . import (__version__, artwork as ART, backup as BK, db, drives as DRV, led as LED,
                music as MU,
-               makemkv as MK,
+               makemkv as MK, metrics as MET,
                notify as NT, platform as P, power as PWR, profiling as PROF, rip as RIP, shares as SH, system as SY,
                tv as TV, updater, web as WEB)
 
@@ -2118,6 +2118,22 @@ def system_backup_delete(name: str, user=Depends(require_user)):
     if not SY.delete_backup(name):
         raise HTTPException(status_code=404, detail="No such backup")
     return {"ok": True}
+
+
+# ─────────────────────────────── metrics ───────────────────────────────
+
+@app.get("/metrics")
+def metrics(request: Request):
+    """For Prometheus. Outside /api because it answers to a token of its own, not to the
+    login or the gate: see riparr/metrics.py."""
+    want = WEB.metrics_token()
+    if not want:
+        raise HTTPException(status_code=404, detail="Metrics are off. Set "
+                            "RIPARR_METRICS_TOKEN in riparr.conf to turn them on.")
+    if not WEB.bearer_matches(request.headers.get("authorization"), want):
+        raise HTTPException(status_code=401, detail="Metrics need their bearer token.",
+                            headers={"WWW-Authenticate": "Bearer"})
+    return Response(MET.render(), headers={"Content-Type": MET.CONTENT_TYPE})
 
 
 # ─────────────────────────────── static ───────────────────────────────

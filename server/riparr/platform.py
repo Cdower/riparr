@@ -286,6 +286,11 @@ def optical_drives():
     return out
 
 
+def optical_drive_count():
+    """How many drives the kernel has, without opening any of them."""
+    return len(_mock_drives() if MOCK else _glob("/dev/sr*"))
+
+
 def _identify_disc(dev):
     """What is in the tray, read once per insertion.
 

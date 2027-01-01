@@ -43,7 +43,9 @@ stock appliance keeps working if you flip none of them.
 
    and put the result in the file. The sign-in form grows an "Access token" field; API
    clients send `Authorization: Bearer <token>`. Until the token has been presented,
-   the service answers nothing but "there is a gate". A wrong token costs the same
+   the service answers nothing but "there is a gate" (and `/metrics`, if you turned
+   it on, which has [a token of its own](guide/07-settings-reference.md#prometheus-metrics)).
+   A wrong token costs the same
    escalating delay as a wrong password.
 
 4. **Turn the power controls off.** Nothing on a web page should be able to turn a

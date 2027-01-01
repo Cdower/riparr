@@ -117,6 +117,12 @@ the processor every ten seconds. It is off by default, sends no disc names or se
 installs nothing, and writes nothing to the card. It is for when somebody is helping you
 work out why a box feels slow.
 
+**Prometheus can scrape the box.** Set `RIPARR_METRICS_TOKEN` in `riparr.conf` and
+`/metrics` reports jobs by state, typical rip times, free space, whether the library and
+the drive are there, and how each scheduled task last went. Off unless set, and the token
+opens nothing else. It never touches the drive and does its work at most once every ten
+seconds. The settings reference in the guide has the list and the scrape config.
+
 **The dashboard does less work every time it refreshes.** The page asks the box for its
 status about once a second during a rip, and each answer used to cost 19 database queries, three scans of the
 drives, two `iw` calls for the WiFi and up to two `timedatectl` calls for the clock. It

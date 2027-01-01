@@ -206,6 +206,12 @@ jobs:
         run: |
           server/.venv/bin/python server/web-edge.test.py
 
+      # /metrics is off until it has a token, answers to that token only, never touches
+      # the drive, and a NAS that stopped answering cannot pile up stuck threads.
+      - name: The metrics endpoint is gated, cheap and survives a dead share
+        run: |
+          server/.venv/bin/python server/metrics.test.py
+
       # A 3D Blu-ray's two cuts are the same film at the same length, so longest-wins
       # picks the 3D one -- twice the size, and most players will not use it. The first
       # fix for that took the smallest title of any runtime tie, which on an obfuscated

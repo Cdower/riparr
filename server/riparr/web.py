@@ -71,6 +71,11 @@ def gate_token():
     return (os.environ.get("RIPARR_AUTH_TOKEN") or "").strip()
 
 
+def metrics_token():
+    """What a scraper must present to GET /metrics, or "" when metrics are off."""
+    return (os.environ.get("RIPARR_METRICS_TOKEN") or "").strip()
+
+
 def max_body():
     try:
         return int(os.environ.get("RIPARR_MAX_BODY_BYTES") or DEFAULT_MAX_BODY)
@@ -85,8 +90,9 @@ def cookie_secure():
     return P.env_flag("RIPARR_COOKIE_SECURE", False)
 
 
-def token_matches(presented):
-    want = gate_token()
+def token_matches(presented, want=None):
+    """Does this match the gate token, or `want` when another one is asked about?"""
+    want = gate_token() if want is None else want
     if not want or not isinstance(presented, str):
         return False
     return hmac.compare_digest(presented.encode(), want.encode())
@@ -109,10 +115,15 @@ async def _reply(send, status, detail):
     await send({"type": "http.response.body", "body": body})
 
 
+def bearer_matches(auth, want=None):
+    """Is this Authorization header a bearer token that `token_matches`?"""
+    auth = auth or ""
+    return auth.lower().startswith("bearer ") and token_matches(auth[7:].strip(), want)
+
+
 def _bearer_ok(headers):
     """True when the request authenticates with the gate token in a bearer header."""
-    auth = headers.get(b"authorization") or ""
-    return auth.lower().startswith("bearer ") and token_matches(auth[7:].strip())
+    return bearer_matches(headers.get(b"authorization"))
 
 
 def _gate_cookie_ok(headers, verify):

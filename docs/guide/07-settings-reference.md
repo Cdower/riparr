@@ -414,6 +414,7 @@ change: `sudo systemctl restart riparr riparr-netwatch`.
 | `RIPARR_NETWATCH_REBOOT` | `1` on the appliance | `0` means the Wi-Fi watchdog may re-associate and reload the driver but never restart the box, whatever the page's "restart as a last resort" switch says. The installer sets `0` on a machine that is not an appliance |
 | `RIPARR_NETWATCH_IFACE` | the interface with the default route | Watch this interface whether or not it is wireless. Unset, the watchdog does nothing on a wired box |
 | `RIPARR_AUTH_TOKEN` | unset | An access token every API request must carry, as well as a login: the sign-in form asks for it, or send `Authorization: Bearer <token>`. Off unless set |
+| `RIPARR_METRICS_TOKEN` | unset | Turns on `/metrics` for Prometheus, and is the bearer token a scraper must send. Off unless set. See [Prometheus metrics](#prometheus-metrics) below |
 | `RIPARR_COOKIE_SECURE` | `0` | `1` marks the sign-in cookies `Secure`. Only behind HTTPS -- over plain HTTP the browser would never send them back |
 | `RIPARR_MAX_BODY_BYTES` | `67108864` | The largest request body the service reads (backup uploads, settings imports) |
 | `RIPARR_UPDATE_REQUIRE_PROVENANCE` | `0` | `1` makes the updater refuse a release whose build attestation it cannot fully verify (needs `gh` or sigstore-python on the box) |
@@ -464,6 +465,40 @@ Cloud:
 profile, and tells you whether Grafana accepted it. If it says *Sent*, the profile shows
 up in Grafana under Explore → Profiles within a minute or so. Switch the checkbox off and
 the box stops sending at once.
+
+### Prometheus metrics
+
+If you already run Prometheus, the box can be scraped. Make a token with
+`openssl rand -hex 24`, put it in `riparr.conf` (or `/etc/default/riparr`) as
+`RIPARR_METRICS_TOKEN=<the token>`, and run `sudo systemctl restart riparr`. Then:
+
+```yaml
+scrape_configs:
+  - job_name: riparr
+    scrape_interval: 60s
+    authorization:
+      credentials: <the token>
+    static_configs:
+      - targets: ["riparr.local:9797"]
+```
+
+The token opens `/metrics` and nothing else, and `RIPARR_AUTH_TOKEN` does not open
+`/metrics`. No disc names, file names or settings are in it.
+
+| Metric | What it is |
+|---|---|
+| `riparr_info{version}` | Always 1; the label is the running version |
+| `riparr_jobs{state}` | Jobs in each state, finished ones included. A retry takes a job back out of `failed`, so this can go down |
+| `riparr_rip_typical_duration_seconds{disc}` | The median time of the last 20 successful jobs for `dvd`, `bluray`, `uhd` and `cd`. Missing until there are two |
+| `riparr_staging_free_bytes`, `riparr_staging_size_bytes` | The space rips are staged in |
+| `riparr_library_available` | 1 when the default library share is mounted, writable and answering. Other shares are not covered |
+| `riparr_library_free_bytes` | Free space on that share. Missing while it is unavailable |
+| `riparr_optical_drives` | How many drives are plugged in |
+| `riparr_task_last_success{task}` | 1 if that scheduled task's last run worked. Missing until it has run |
+| `riparr_task_last_run_timestamp_seconds{task}` | When it last finished |
+
+Scraping costs the box next to nothing: it never touches the drive, and the numbers are
+worked out at most once every ten seconds however often they are asked for.
 
 ---
 
