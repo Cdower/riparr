@@ -35,6 +35,11 @@ os.environ["RIPARR_MOCK_FAST"] = "1"
 
 from riparr import db, music as MU, platform as P, rip, shares as SH, system as SY  # noqa: E402
 
+# Its own, because this runs as root where there is a Samba to test against, and whatever
+# root leaves in the folders the suites share is one the next suite can't write to.
+P.STAGING = rip.STAGING = os.path.join(_tmp, "staging")
+SH.MOCK_SHARE_ROOT = os.path.join(_tmp, "share")
+
 failures = []
 
 
