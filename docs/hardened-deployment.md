@@ -30,7 +30,7 @@ stock appliance keeps working if you flip none of them.
    a proxy on the same machine. If the proxy is somewhere else, another container
    included, set `FORWARDED_ALLOW_IPS=<the proxy's address>` for the service, so that
    it sees who is really signing in. Without that every visitor is one address, and
-   somebody guessing passwords slows your own sign-in down.
+   somebody guessing without a pause can keep you from signing in until they stop.
 
 2. **Mark the cookies secure**, now that there is TLS in front:
 

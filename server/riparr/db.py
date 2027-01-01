@@ -404,8 +404,6 @@ DEFAULTS = {
     # The prefix Home Assistant discovery was last announced under, so it can be
     # taken back. Written by mqtt.py, not by a person.
     "mqtt_discovery_published": "",
-    # Set once the cookie key has been replaced after the version that put it in backups.
-    "session_secret_rotated": False,
     "makemkv_key": "",
     # Resolved from whichever source answered, and only ever the expiry of the key this
     # box actually holds -- see makemkv._record_expiry. Durable, so the countdown keeps
@@ -672,7 +670,7 @@ HIDDEN_SETTINGS = ("session_secret", "wifi_networks")
 # State about *this* box that a backup or an export from another moment must not
 # overwrite. The cookie key is one. What is retained on the MQTT broker is another: put
 # back an older value and the box forgets entities it announced, and can never delete them.
-NOT_RESTORED = ("session_secret", "session_secret_rotated", "mqtt_discovery_published")
+NOT_RESTORED = ("session_secret", "mqtt_discovery_published")
 
 # Left out of a backup and of an export, like the share passwords are: both are files
 # that get downloaded and mailed around. The cookie key in one of them signs anybody in;
@@ -1063,6 +1061,21 @@ def job_for_remote_name(name):
         "SELECT * FROM jobs WHERE remote_name=? AND state='done' "
         "ORDER BY id DESC LIMIT 1", (name,)).fetchone()
     return dict(row) if row else None
+
+
+def filed_since(name, since, job_id):
+    """Has any other job put something at this path since then? Looks inside season plans,
+    because a season's own `remote_name` is only the last file it sent."""
+    for r in conn().execute("SELECT * FROM jobs WHERE id!=? AND updated_at>=?",
+                            (job_id, since)):
+        job = dict(r)
+        if job["state"] == "done" and job.get("remote_name") == name:
+            return True
+        plan = episode_plan(job)
+        if any(x.get("state") == "done" and x.get("remote_name") == name
+               for x in (plan.get("episodes") or []) + (plan.get("extras") or [])):
+            return True
+    return False
 
 
 def forget_disc(fingerprint):

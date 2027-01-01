@@ -284,6 +284,10 @@ check("a planted link is replaced, not followed",
 db.create_user("owner", "forgotten1")
 db.set("setup_complete", True)
 before = MAIN._secret()
+check("a backup's half of the cookie key signs nothing",
+      (db.get("session_secret") in before, db.get("session_secret") == before), (True, False))
+check("the other half is for the service's eyes only",
+      stat.S_IMODE(os.stat(MAIN._key_file()).st_mode), 0o600)
 P.boot_dir = lambda: None
 MAIN._check_password_reset()
 check("the account is cleared", db.has_users(), False)

@@ -94,11 +94,36 @@ def _secret():
     global _SECRET
     if _SECRET:
         return _SECRET
-    s = db.get("session_secret")
-    if not s:
-        s = db.set("session_secret", os.urandom(32).hex())
-    _SECRET = s
-    return s
+    try:
+        with open(_key_file()) as f:
+            key = f.read().strip()
+    except FileNotFoundError:
+        key = ""
+    if not key:
+        key = _new_key()
+    # The setting is the half an older version knows. Kept in the mix so that a password
+    # changed while the box was rolled back to one still signs everybody out.
+    _SECRET = key + (db.get("session_secret") or db.set("session_secret",
+                                                        os.urandom(32).hex()))
+    return _SECRET
+
+
+def _key_file():
+    """Beside the database rather than in it. Backups used to carry the whole key, and
+    those made by an older version, before this one or after a rollback, still carry the
+    half that is a setting."""
+    return db.DB_PATH + ".key"
+
+
+def _new_key():
+    key, path = os.urandom(32).hex(), _key_file()
+    tmp = path + ".new"
+    with open(os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600), "w") as f:
+        f.write(key)
+        f.flush()
+        os.fsync(f.fileno())
+    os.replace(tmp, path)
+    return key
 
 
 def _rotate_secret():
@@ -107,7 +132,7 @@ def _rotate_secret():
     stateless (nothing to delete), so revocation is done by changing the key they were
     signed under."""
     global _SECRET, _GATE_SERIALIZER
-    _SECRET = db.set("session_secret", os.urandom(32).hex())
+    _SECRET = _new_key() + db.set("session_secret", os.urandom(32).hex())
     _GATE_SERIALIZER = None
     return _SECRET
 
@@ -161,11 +186,6 @@ def _check_password_reset():
 @app.on_event("startup")
 def _startup():
     db.init()
-    if not db.get("session_secret_rotated"):
-        # Backups used to carry the key that signs the sign-in cookie, and anybody
-        # holding one could sign themselves in. So it is changed, once.
-        _rotate_secret()
-        db.set("session_secret_rotated", True)
     _secret()
     SY.init()
     _check_password_reset()
@@ -243,8 +263,9 @@ _LOGIN_DELAY_CAP = 5.0      # seconds; the longest anyone ever waits
 _LOGIN_ALERT_AT = 5         # failures before it becomes a logged security event
 # One attempt at a time from any one address, so a guessing run cannot get round the wait
 # by sending its guesses side by side. The next few wait their turn rather than being
-# refused: behind a reverse proxy everybody is one address, and the owner has to get in
-# past whoever else is trying. Per address, never box-wide: a limit a stranger could fill
+# refused, since a household can share an address. Behind a proxy that doesn't say who is
+# asking, a stranger can still keep that queue full: FORWARDED_ALLOW_IPS is the answer
+# to that (docs/guide/09-docker.md), not anything that can be done here. Per address, never box-wide: a limit a stranger could fill
 # for everybody would be the lockout this design refuses to have. The ceilings only bound
 # memory; waiting costs no thread (see _login_attempt).
 _LOGIN_WAITING_MAX = 256

@@ -3344,9 +3344,9 @@ def _file_film_extras(job, s, transport, name, kind="movie"):
         return
     root = _library_root(kind)
     for x in extras:
-        rel = _free_extra_name(job, transport, "%s/%s/%s.mkv" % (
-            film_dir, EXTRAS_FOLDER, sanitise(x.get("name") or "Extra")))
         try:
+            rel = _free_extra_name(transport.taken, "%s/%s/%s.mkv" % (
+                film_dir, EXTRAS_FOLDER, sanitise(x.get("name") or "Extra")))
             if _in_library(x["path"], kind):
                 dest = os.path.join(root, rel)
                 os.makedirs(os.path.dirname(dest), exist_ok=True)
@@ -3356,13 +3356,16 @@ def _file_film_extras(job, s, transport, name, kind="movie"):
                 if not r.get("ok"):
                     raise OSError(r.get("error"))
             x["state"], x["remote_name"] = "done", rel
-        except OSError as e:
+        except (OSError, SH.NoAnswer) as e:
+            # NoAnswer included: waiting for the share here would send the film again.
             x["state"], x["error"] = "failed", str(e)
             log.warning("Job %d: couldn't file extra %s: %s", job["id"], x["name"], e)
         for y in all_x:
             if y["index"] == x["index"]:
                 y.update(x)
-    db.update_job(job["id"], extras=all_x)
+        # Each as it lands, so a film that has to be sent again doesn't bring its extras
+        # with it as "(2)".
+        db.update_job(job["id"], extras=all_x)
     log.info("Job %d: %d extra%s filed beside the film", job["id"], len(extras),
              "" if len(extras) == 1 else "s")
 
@@ -3896,6 +3899,8 @@ def _transfer(job, s, local_path, cancel_ev):
     if cancel_ev.is_set():
         raise Cancelled()
     if not r.get("ok"):
+        if r.get("untouched"):
+            db.update_job(job["id"], remote_name=None)     # not this job's after all
         _share_dropped(job, transport, title, r)
         raise RipFailed("Couldn't write to your library: %s" % r.get("error"))
     _file_film_extras(job, s, transport, name, kind)
@@ -3924,11 +3929,14 @@ def _started_sending(job, name):
 
 def _taken(job, transport, name):
     """Is something already at this name? Waits for a share that can't say: recording the
-    name on the strength of no answer made whatever was there look like this job's own."""
+    name on the strength of no answer made whatever was there look like this job's own.
+    Counted like any other drop, for a share that answers everything but this."""
     try:
         return transport.taken(name)
-    except SH.NoAnswer:
-        _come_back_later(job, job.get("title") or "A disc", "rip", "safe")
+    except SH.NoAnswer as e:
+        _share_dropped(job, transport, job.get("title") or "A disc",
+                       {"dropped": True, "error": "no answer about %s" % e})
+        raise                                # not reached: a drop is always raised above
 
 
 def _avoid_clobbering(transport, name, job, s, started=None):
@@ -4102,6 +4110,8 @@ def _transfer_season(job, s, base, cancel_ev):
         # Where an earlier attempt at this same episode was putting it. Kept on the row,
         # because the job has one recorded name and two extras can be called the same.
         claimed = row.get("sending_to")
+        if claimed and db.filed_since(claimed, row.get("sending_at") or 0, job["id"]):
+            claimed = None                   # another disc has filed something there since
         if direct and claimed and local and not os.path.exists(local) and os.path.exists(
                 os.path.join(root, claimed)):
             # Moved into place, and the power went before that was written down.
@@ -4122,12 +4132,12 @@ def _transfer_season(job, s, base, cancel_ev):
         else:
             row["sending_as"] = name
             if row.get("extra"):
-                name = _free_extra_name(job, transport, name)
+                name = _free_extra_name(lambda n: _taken(job, transport, n), name)
             if not direct:
                 name, warning = _avoid_clobbering(transport, name, job, s, started=False)
                 if warning:
                     log.warning("Job %d: %s", job["id"], warning)
-            row["sending_to"] = name
+            row["sending_to"], row["sending_at"] = name, int(time.time())
 
         db.stage_start(job["id"], "upload")
         db.update_job(job["id"], state="transferring", phase=where,
@@ -4168,6 +4178,9 @@ def _transfer_season(job, s, base, cancel_ev):
             if cancel_ev.is_set():
                 raise Cancelled()
             if not r.get("ok"):
+                if r.get("untouched"):
+                    row.pop("sending_to", None)            # not this job's after all
+                    db.update_job(job["id"], episode_plan=plan)
                 _share_dropped(job, transport, job.get("title") or "A season", r,
                                what="episodes")
                 raise RipFailed("Couldn't write %s to your library: %s"
@@ -4180,8 +4193,8 @@ def _transfer_season(job, s, base, cancel_ev):
         row["state"] = "done"
         row["remote_name"] = name
         row["dest"] = transport.describe(name)
-        row.pop("sending_to", None)
-        row.pop("sending_as", None)
+        for k in ("sending_to", "sending_as", "sending_at"):
+            row.pop(k, None)
         db.update_job(job["id"], episode_plan=plan)
         log.info("Job %d: %s is in the library (%s)", job["id"],
                  episode_label(row), name)
@@ -4195,7 +4208,7 @@ def _transfer_season(job, s, base, cancel_ev):
     return transport, _season_folder(job, s, plan, rows), base
 
 
-def _free_extra_name(job, transport, name):
+def _free_extra_name(taken, name):
     """`name`, or `name (2)`, `(3)`... -- whichever is not taken.
 
     Every season of a show shares one Featurettes folder, and extras are named by hand
@@ -4206,7 +4219,7 @@ def _free_extra_name(job, transport, name):
     stem, ext = os.path.splitext(name)
     candidate, n = name, 1
     while True:
-        if not _taken(job, transport, candidate):
+        if not taken(candidate):
             return candidate
         n += 1
         candidate = "%s (%d)%s" % (stem, n, ext)
@@ -4340,9 +4353,10 @@ def _hold_after_rip(job):
     plan = job["_plan"]
     hold = plan["hold"]
     db.stage_end(job["id"])
-    db.update_job(job["id"], state="needs_input", question=hold["question"],
-                  phase="Ripped — waiting to be named", eta_seconds=None,
-                  episode_plan=plan)
+    if not db.advance_job(job["id"], state="needs_input", question=hold["question"],
+                          phase="Ripped — waiting to be named", eta_seconds=None,
+                          episode_plan=plan):
+        raise Cancelled()                    # while the disc was being ejected
     log.info("Job %d ripped and held: %s", job["id"], hold["question"])
     if not _settle_held(job["id"]):
         notify.send("needs_you", title=plan.get("series") or job.get("title") or "A disc",
@@ -5831,6 +5845,23 @@ def _run_job(job):
 
 # ─────────────────────────────── boot recovery ───────────────────────────────
 
+def _say_what_was_left(job):
+    """A film that was whole when the power went is kept, but its disc was not finished
+    with, and nobody would know to put it back in."""
+    left = []
+    unread = [x for x in film_extras_of(job) if x.get("state") not in ("ripped", "done")]
+    if unread:
+        left.append("%d of its extras %s not read"
+                    % (len(unread), "was" if len(unread) == 1 else "were"))
+    if _settings().get("rip_mode") == BOTH and (job.get("output") or MKV) == MKV:
+        left.append("the whole disc was not backed up. Put it back in and Riparr makes "
+                    "just the backup")
+    if left:
+        db.update_job(job["id"], warning=" ".join(x for x in (
+            job.get("warning"), "The power went out after the film was read, so %s."
+            % ", and ".join(left)) if x))
+
+
 def recover():
     """Resolve anything that was mid-flight when the power went (D4).
 
@@ -5849,6 +5880,8 @@ def recover():
                 and (os.path.exists(local) or _mount_away(local))):
             log.info("Job %d was interrupted mid-transfer; the sender will pick it up.",
                      job["id"])
+            if read_through:
+                _say_what_was_left(job)
             db.update_job(job["id"], state="transferring",
                           phase="Waiting to send to your library",
                           bytes_sent=0, bytes_verified=0,

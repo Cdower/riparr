@@ -639,6 +639,7 @@ class Transport:
 
         stop = threading.Event()
         growing = [part]                  # the name to watch: see the fallback below
+        untouched = False                 # certain that nothing was put at `name`
 
         def watch():
             while not stop.wait(poll):
@@ -659,7 +660,9 @@ class Transport:
                 # own name, as every version before this one did.
                 growing[0] = name
                 error = self._send(local_path, name, total, cancel)
-            elif not error:
+            elif error:
+                untouched = True
+            else:
                 error = self._rename(part, name)
                 if error and not _gone_away(error):
                     # A share that lets a file be made and not renamed. The name has to
@@ -675,7 +678,8 @@ class Transport:
         if cancel is not None and cancel.is_set():
             return {"ok": False, "error": "Cancelled"}
         if error:
-            return {"ok": False, "error": _clean(error), "dropped": _gone_away(error)}
+            return {"ok": False, "error": _clean(error), "dropped": _gone_away(error),
+                    "untouched": untouched}
         if progress:
             progress(total, total)
         return {"ok": True, "bytes": total, "target": self.describe(name)}

@@ -122,7 +122,8 @@ interface and everything that touches a disc run as `PUID`. Don't use `--user`.
 
 Set `FORWARDED_ALLOW_IPS` to the proxy container's address. Riparr makes each address
 wait after a wrong password, and without this every visitor has the proxy's address, so
-somebody guessing makes you wait too.
+somebody guessing without a pause can keep you from signing in until they stop. Browsers
+that are already signed in carry on as usual.
 
 ## It doesn't need `--privileged`
 

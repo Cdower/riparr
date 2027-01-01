@@ -18,7 +18,8 @@ starts. A reset also signs out every browser that was signed in before it.
 
 **Wrong passwords can no longer lock you out.** After 1,025 of them in a row, which a
 script gets through in under two hours, every sign-in failed until the box was restarted,
-yours included. Each address now also has its attempts taken one at a time, so sending guesses
+yours included. (Behind a reverse proxy on another address, set `FORWARDED_ALLOW_IPS` too:
+see the Docker page of the guide.) Each address now also has its attempts taken one at a time, so sending guesses
 side by side no longer gets round the wait.
 
 **Backups and exported settings carry no secrets.** The file used to hold your Wi-Fi

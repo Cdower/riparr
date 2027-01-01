@@ -259,6 +259,69 @@ P.library_mounted = real_mounted
 os.unlink(P.LIBRARY_MOUNT)
 db.set("transfer_mode", "burst")
 
+print("a name claimed and never used is given back")
+shutil.rmtree(SH.MOCK_SHARE_ROOT, ignore_errors=True)
+first, second = season("Shared", extras=("Extra",)), season("Shared", extras=("Extra",))
+for untouched in (True, False):
+    # The share drops under the first season's extra, and the second is sent meanwhile.
+    real_put = SH.Transport.put
+
+    def put(self, path, name, **k):
+        if "Extra" in name:
+            return {"ok": False, "error": "gone", "dropped": True, "untouched": untouched}
+        return real_put(self, path, name, **k)
+
+    SH.Transport.put = put
+    rip._send_one(db.get_job(first["id"]))
+    SH.Transport.put = real_put
+    check("the claim is %s" % ("dropped" if untouched else "kept when it may have been used"),
+          "sending_to" in rows_of(first)[1], not untouched)
+rip._send_one(db.get_job(second["id"]))
+theirs = rows_of(second)[1]["remote_name"]
+with open(SH._mock_path(t.host, t.share, t._remote(theirs)), "rb") as f:
+    held = f.read()
+rip._send_one(db.get_job(first["id"]))
+check("both seasons are filed", [db.get_job(x["id"])["state"] for x in (first, second)],
+      ["done", "done"])
+check("under two names", rows_of(first)[1]["remote_name"] != theirs, True)
+with open(SH._mock_path(t.host, t.share, t._remote(theirs)), "rb") as f:
+    check("and the other disc's file is untouched", f.read() == held, True)
+
+print("a share that answers everything but the one question")
+job = staged(title="Deaf")
+real_taken = SH.Transport.taken
+
+
+def no_answer(self, name):
+    raise SH.NoAnswer(name)
+
+
+SH.Transport.taken = no_answer
+for tries in range(1, 20):
+    rip._send_one(db.get_job(job["id"]))
+    if db.get_job(job["id"])["state"] == "failed":
+        break
+check("is given up on", tries, rip.DROPS_ALLOWED + 1)
+check("with the film still there to retry", os.path.exists(job["local_path"]), True)
+job = staged(title="Bonus", year=1999)
+xs = []
+for n in range(1, 4):
+    x = os.path.join(os.path.dirname(job["local_path"]), "x%d.mkv" % n)
+    shutil.copy(job["local_path"], x)
+    xs.append({"index": n, "name": "Bit %d" % n, "state": "ripped", "path": x})
+db.update_job(job["id"], extras=xs)
+SH.Transport.taken = lambda self, name: no_answer(self, name) if "Bit 2" in name else (
+    real_taken(self, name))
+sent = []
+SH.Transport.put = lambda self, path, name, **k: sent.append(
+    os.path.basename(name)) or real_put(self, path, name, **k)
+rip._send_one(db.get_job(job["id"]))
+SH.Transport.put, SH.Transport.taken = real_put, real_taken
+row = db.get_job(job["id"])
+check("nor does it cost a film that has arrived",
+      (row["state"], [x["state"] for x in rip.film_extras_of(row)], len(sent)),
+      ("done", ["done", "failed", "done"], 3))
+
 print("a share that can't say is not a share with nothing there")
 shutil.rmtree(SH.MOCK_SHARE_ROOT, ignore_errors=True)
 job = staged(title="Mine", year=2003, disc_family="dvd")
@@ -303,9 +366,28 @@ SH.Transport.put = real_put
 check("nor by a share that went away",
       (db.get_job(job["id"])["state"], os.path.exists(job["local_path"])), ("cancelled", False))
 
+job = season("Held")
+plan = db.episode_plan(job)
+plan["hold"] = {"question": "Which season?"}
+db.update_job(job["id"], episode_plan=plan, state="ripping")
+held_job = dict(db.get_job(job["id"]), _plan=plan)
+rip.cancel(job["id"])
+try:
+    rip._hold_after_rip(held_job)
+    said = "held"
+except rip.Cancelled:
+    said = "cancelled"
+check("nor by a season that needed a name", (said, db.get_job(job["id"])["state"]),
+      ("cancelled", "cancelled"))
+
 print("a film that was whole when the power went is sent")
-job = staged(title="Extras", state="ripping", phase="Extra 1 of 3")
+db.set("rip_mode", rip.BOTH)
+job = staged(title="Extras", state="ripping", phase="Extra 1 of 3", output=rip.MKV,
+             extras=[{"index": 1, "name": "x", "state": "pending"}])
 rip.recover()
+db.set("rip_mode", "main")
+check("and says what the disc still owes", [w in (db.get_job(job["id"])["warning"] or "")
+      for w in ("1 of its extras was not read", "not backed up")], [True, True])
 check("not thrown away", (db.get_job(job["id"])["state"], os.path.exists(job["local_path"])),
       ("transferring", True))
 db.update_job(job["id"], state="cancelled")
