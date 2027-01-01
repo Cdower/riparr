@@ -18,6 +18,7 @@ import subprocess
 import sys
 import tempfile
 import threading
+import time
 import types
 import urllib.error
 import zipfile
@@ -137,22 +138,27 @@ check("five thousand failures is the cap, not a crash", MAIN._login_delay(),
 
 
 async def attempts():
-    out = []
-    MAIN._login_fails = 1                                  # half a second
-    async with MAIN._login_attempt(request("10.0.0.5")):
-        for who in ("10.0.0.5", "10.0.0.9"):
-            try:
-                async with MAIN._login_attempt(request(who)):
-                    out.append("let in")
-            except HTTPException as e:
-                out.append(e.status_code)
-    async with MAIN._login_attempt(request("10.0.0.5")):
-        out.append("free again")
-    return out
+    MAIN._login_fails, MAIN._login_waiting = 1, {}          # half a second each
+    order, started = [], time.monotonic()
+
+    async def one(who, n):
+        try:
+            async with MAIN._login_attempt(request(who)):
+                order.append((who, n, round((time.monotonic() - started) * 2)))
+        except HTTPException as e:
+            order.append((who, n, e.status_code))
+    await asyncio.gather(*[one("10.0.0.5", n) for n in range(MAIN._LOGIN_QUEUE_MAX + 2)],
+                         one("10.0.0.9", 0))
+    return order
 
 
-check("one at a time from an address, and nobody else is held up by it",
-      asyncio.run(attempts()), [429, "let in", "free again"])
+order = asyncio.run(attempts())
+mine = [x[2] for x in order if x[0] == "10.0.0.5"]
+check("one at a time from an address, each paying the wait",
+      [x for x in mine if x != 429], list(range(1, MAIN._LOGIN_QUEUE_MAX + 1)))
+check("with a limit to the queue", mine.count(429), 2)
+check("and nobody else is held up by it", [x[2] for x in order if x[0] == "10.0.0.9"], [1])
+check("nothing is left behind", MAIN._login_waiting, {})
 MAIN._login_fails = 0
 check("an IPv6 /64 is one address", MAIN._login_address(request("2001:db8::1")),
       MAIN._login_address(request("2001:db8::ffff")))

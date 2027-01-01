@@ -404,6 +404,8 @@ DEFAULTS = {
     # The prefix Home Assistant discovery was last announced under, so it can be
     # taken back. Written by mqtt.py, not by a person.
     "mqtt_discovery_published": "",
+    # Set once the cookie key has been replaced after the version that put it in backups.
+    "session_secret_rotated": False,
     "makemkv_key": "",
     # Resolved from whichever source answered, and only ever the expiry of the key this
     # box actually holds -- see makemkv._record_expiry. Durable, so the countdown keeps
@@ -670,7 +672,7 @@ HIDDEN_SETTINGS = ("session_secret", "wifi_networks")
 # State about *this* box that a backup or an export from another moment must not
 # overwrite. The cookie key is one. What is retained on the MQTT broker is another: put
 # back an older value and the box forgets entities it announced, and can never delete them.
-NOT_RESTORED = ("session_secret", "mqtt_discovery_published")
+NOT_RESTORED = ("session_secret", "session_secret_rotated", "mqtt_discovery_published")
 
 # Left out of a backup and of an export, like the share passwords are: both are files
 # that get downloaded and mailed around. The cookie key in one of them signs anybody in;
@@ -1316,6 +1318,30 @@ def create_job(**fields):
                     [fields[k] for k in keys])
     c.commit()
     return cur.lastrowid
+
+
+def advance_job(job_id, **fields):
+    """`update_job`, unless the job has ended in the meantime. True if it was written."""
+    _encode_json(fields)
+    fields["updated_at"] = int(time.time())
+    keys = list(fields)
+    c = conn()
+    cur = c.execute("UPDATE jobs SET %s WHERE id=? AND state NOT IN (%s)"
+                    % (",".join("%s=?" % k for k in keys), ",".join("?" * len(FINAL_STATES))),
+                    [fields[k] for k in keys] + [job_id] + list(FINAL_STATES))
+    c.commit()
+    if "state" in fields:
+        _typical_changed()
+    return cur.rowcount > 0
+
+
+def open_episode_plans():
+    """The plans of seasons that may still have episodes to file: every one not done or
+    cancelled, except those another job carried on, which holds the same episodes."""
+    return [episode_plan(dict(r)) for r in conn().execute(
+        "SELECT * FROM jobs WHERE kind='tv' AND episode_plan IS NOT NULL "
+        "AND state NOT IN ('done','cancelled') "
+        "AND NOT (state='failed' AND COALESCE(error,'') LIKE '%Carried on by job%')")]
 
 
 def update_job(job_id, **fields):

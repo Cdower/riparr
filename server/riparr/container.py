@@ -150,6 +150,9 @@ class FolderTransport:
         except OSError:
             return None
 
+    def taken(self, name):
+        return os.path.lexists(self._path(name))
+
     def tree_sizes(self, name):
         base, out = self._path(name), {}
         for d, _dirs, files in os.walk(base):

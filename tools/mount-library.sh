@@ -140,6 +140,9 @@ if default_id not in wanted:
     wanted.append(default_id)
 
 for sid in wanted:
+    # It ends up in the path of the mount, and SQLite keeps whatever it was given.
+    if type(sid) is not int or sid <= 0:
+        refuse(repr(sid)[:40], "its id is not a number"); continue
     r = shares[sid]
     share = (r["path"] or "").strip("/").split("/")[0]
     user, dom = r["username"] or "", "-"
@@ -151,13 +154,13 @@ for sid in wanted:
             user, _, dom = user.partition("@")
     if not (r["host"] and share):
         continue
-    if not HOST_OK.match(r["host"]):
+    if not HOST_OK.fullmatch(r["host"]):
         refuse(sid, "host %r is not a host name or address" % r["host"]); continue
-    if not SHARE_OK.match(share):
+    if not SHARE_OK.fullmatch(share):
         refuse(sid, "share name %r has a character a mount cannot take" % share); continue
-    if dom != "-" and not DOMAIN_OK.match(dom):
+    if dom != "-" and not DOMAIN_OK.fullmatch(dom):
         refuse(sid, "domain %r is not a domain name" % dom); continue
-    if not CRED_OK.match(user or "") or not CRED_OK.match(r["password"] or ""):
+    if not CRED_OK.fullmatch(user or "") or not CRED_OK.fullmatch(r["password"] or ""):
         refuse(sid, "the user name or password spans more than one line"); continue
     print("\t".join([str(sid), "1" if sid == default_id else "0",
                      r["host"], share, user or "-", dom or "-"]))
@@ -176,7 +179,7 @@ lower() { printf '%s' "$1" | tr '[:upper:]' '[:lower:]'; }
 # mounted twice is how "already mounted" was first noticed to be the wrong question.
 WANTED=$'\n'
 while IFS=$'\t' read -r SID ISDEF _rest; do
-  [ -n "${SID:-}" ] || continue
+  [[ "${SID:-}" =~ ^[0-9]+$ ]] || continue
   if [ "$ISDEF" = "1" ]; then WANTED+="$MOUNT"$'\n'; else WANTED+="$MOUNT-$SID"$'\n'; fi
 done <<< "$ROWS"
 for m in "$MOUNT" "$MOUNT"-*; do
@@ -238,7 +241,7 @@ NBEOF
 }
 
 while IFS=$'\t' read -r SID ISDEF HOST SHARE USER DOMAIN; do
-  [ -n "${SID:-}" ] || continue
+  [[ "${SID:-}" =~ ^[0-9]+$ ]] || continue
   if [ "$ISDEF" = "1" ]; then TARGET="$MOUNT"; else TARGET="$MOUNT-$SID"; fi
   WANT="//$HOST/$SHARE"
 

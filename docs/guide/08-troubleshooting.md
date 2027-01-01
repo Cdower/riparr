@@ -495,8 +495,8 @@ If Riparr itself isn't responding, a press still turns the box off within ten se
 
 ## Starting over
 
-**Settings → System → Export settings** first, if you can reach the box. Then re-flash the
-card and import the file after setup. Takes about a minute.
+Make a backup under **System → Backup** and download it first, if you can reach the box.
+Then re-flash the card, and upload and restore the file after setup. Takes about a minute.
 
 ## Reporting a bug
 

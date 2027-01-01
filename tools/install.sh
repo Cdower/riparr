@@ -372,13 +372,14 @@ SERVICE
   # (riparr-update.sh) to do the same for each release it downloads and verifies. See
   # packaging/riparr-update.sh and docs/security.md.
   #
-  # The two helpers that do this are installed first, from the tree being installed:
+  # The helpers that do this are installed first, from the tree being installed:
   # whoever runs `sudo bash tools/install.sh` has already decided to run this tree as
   # root. Every other helper and unit is installed by apply-system.sh, which refuses
   # anything in the tree that is not root-owned by then.
   install -d -o root -g root -m 0755 /usr/local/lib/riparr
   install -o root -g root -m 0755 "$SRC/packaging/riparr-update.sh" /usr/local/lib/riparr/riparr-update.sh
   install -o root -g root -m 0755 "$SRC/packaging/apply-system.sh" /usr/local/lib/riparr/apply-system.sh
+  install -o root -g root -m 0644 "$SRC/packaging/status-lib.sh" /usr/local/lib/riparr/status-lib.sh
   info "installing dependencies (a few minutes on a Zero 2 W)"
   RIPARR_INSTALL_DIR="$INSTALL_DIR" /usr/local/lib/riparr/riparr-update.sh \
       --from-tree "$SRC" --version "$VERSION" --no-restart \

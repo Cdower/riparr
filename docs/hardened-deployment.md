@@ -27,7 +27,10 @@ stock appliance keeps working if you flip none of them.
    which gives you `https://<box>.<tailnet>.ts.net` with a real certificate, only on
    your tailnet. Or any reverse proxy you already run (Caddy, nginx, Traefik) with TLS;
    the service speaks plain HTTP on `127.0.0.1:9797` and needs nothing special from
-   the proxy.
+   a proxy on the same machine. If the proxy is somewhere else, another container
+   included, set `FORWARDED_ALLOW_IPS=<the proxy's address>` for the service, so that
+   it sees who is really signing in. Without that every visitor is one address, and
+   somebody guessing passwords slows your own sign-in down.
 
 2. **Mark the cookies secure**, now that there is TLS in front:
 

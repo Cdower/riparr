@@ -497,8 +497,7 @@ the password itself is never written down.
 
 | Setting | Notes |
 |---|---|
-| **Export settings** | Downloads a JSON file. **Do this once you're set up.** Rebuilding a card becomes a 30-second job. Passwords, tokens, webhook addresses and Wi-Fi keys are left out, here and in backups; importing says which to enter again |
-| **Import settings** | Restore from that file |
+| **Backups** | Under **System → Backup**: make one, download it, upload it again, restore it. **Do this once you're set up.** Rebuilding a card becomes a 30-second job. Passwords, tokens, webhook addresses and Wi-Fi keys are left out; restoring says which to enter again |
 | **Change password** | Web interface login. Forgotten it? Put an empty file called `riparr-reset` on the card's boot partition — no re-flash, and nothing else is lost |
 | **Update** | Check now, and install. See [Updates](#updates) below |
 | **Logs** | Download a log bundle for bug reports |

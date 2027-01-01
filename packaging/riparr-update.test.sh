@@ -179,6 +179,18 @@ check "the broken one is not what rollback would go to" "$(readlink "$ROOT/previ
 check "nor is it kept" "$(ls "$ROOT/releases" | tr '\n' ' ')" "v1.1.0 v1.2.0 "
 check "the service was restarted into each" "$(grep -c '^systemctl restart riparr.service' "$CALLS")" "2"
 
+ln -sfn releases/v1.3.0 "$ROOT/previous"; cp -r "$ROOT/releases/v1.1.0" "$ROOT/releases/v1.3.0"
+"$UPDATE" --tag v1.3.0 >/dev/null 2>&1
+check "not even when that is where previous already pointed" "$(readlink "$ROOT/previous" || echo none)" "none"
+
+echo "the files install.sh places are enough to run it"
+mkdir -p "$T/lib2"
+for f in $(sed -n 's|.*"$SRC/packaging/\([a-z-]*\.sh\)" /usr/local/lib/riparr/.*|\1|p' "$HERE/../tools/install.sh"); do
+  install -m 0755 "$HERE/$f" "$T/lib2/$f"
+done
+RIPARR_INSTALL_DIR="$T/opt2" "$T/lib2/riparr-update.sh" --tag nonsense >/dev/null 2>&1
+check "it gets as far as reading its arguments" "$?" "2"
+
 echo "a service that was already down is not a reason to go back"
 touch "$T/service-down"
 make_release v1.3.1 FIXED

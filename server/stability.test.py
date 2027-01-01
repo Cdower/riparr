@@ -14,6 +14,7 @@ import glob
 import logging
 import os
 import shutil
+import socket
 import sqlite3
 import subprocess
 import sys
@@ -29,6 +30,7 @@ _tmp = tempfile.mkdtemp(prefix="riparr-stability-")
 os.environ["RIPARR_DB"] = os.path.join(_tmp, "test.db")
 os.environ["RIPARR_MOCK_CONTENT"] = "movie"
 os.environ["RIPARR_APPLIANCE"] = "0"
+os.environ["RIPARR_LIBRARY_MOUNT"] = os.path.join(_tmp, "library")   # never the real one
 os.environ["RIPARR_MOCK_FAST"] = "1"
 
 from riparr import db, music as MU, platform as P, rip, shares as SH, system as SY  # noqa: E402
@@ -166,6 +168,147 @@ P.library_mounted = lambda share=None: True
 rip._send_one(db.get_job(job["id"]))
 check("mounted and not there is a failure", db.get_job(job["id"])["state"], "failed")
 P.library_mounted = real_mounted
+
+print("a season knows which file belongs to which episode")
+
+
+def season(name, where=None, extras=("Extra", "Extra"), **fields):
+    """A season that has been read: one episode and some extras, each its own file."""
+    job_id = db.create_job(title=name, kind="tv", state="transferring", output=rip.MKV,
+                           fingerprint="fp-" + name, bytes_sent=0)
+    base = where or os.path.join(rip.STAGING, "job-%d" % job_id)
+    if where:
+        base = os.path.join(where, ".riparr-incoming", "job-%d" % job_id)
+
+    def row(n, **k):
+        folder = os.path.join(base, "ep-%d" % n)
+        os.makedirs(folder, exist_ok=True)
+        path = os.path.join(folder, "t%d.mkv" % n)
+        with open(path, "wb") as f:
+            f.write(bytes([n]) * (1000 + n))
+        return dict(k, title_index=n, index=n, state="ripped", path=path, bytes=1000 + n)
+
+    plan = {"series": name, "season": 1,
+            "episodes": [row(0, season=1, episode=1, episode_title="One")],
+            "extras": [row(n, extra=True, include=True, name=x) for n, x in enumerate(extras, 1)]}
+    db.update_job(job_id, episode_plan=plan, local_path=base, **fields)
+    return db.get_job(job_id)
+
+
+def rows_of(job):
+    return rip.season_rows(db.episode_plan(db.get_job(job["id"])))
+
+
+shutil.rmtree(SH.MOCK_SHARE_ROOT, ignore_errors=True)
+job = season("Twins")
+rip._send_one(job)
+check("the season is filed", db.get_job(job["id"])["state"], "done")
+check("two extras of one name are two files",
+      len({x["remote_name"] for x in rows_of(job)}), 3)
+check("and both are there", len([x for x in listing() if "Extra" in x]), 2)
+
+lib = rip._library_root("tv")
+os.makedirs(SH._mock_path(t.host, t.share, ""), exist_ok=True)
+os.symlink(SH._mock_path(t.host, t.share, ""), P.LIBRARY_MOUNT)    # one share, seen both ways
+db.set("transfer_mode", "direct")
+real_mounted, P.library_mounted = P.library_mounted, lambda share=None: True
+real_verify, drops = rip._verify, []
+
+
+def dropping_verify(job, *a):
+    if len(drops) < 2:
+        drops.append(1)
+        rip._share_dropped(job, t, "x", {"dropped": True, "error": "gone"})
+
+
+rip._verify = dropping_verify
+job = season("Direct Show", where=lib)
+for _ in range(3):
+    rip._send_one(db.get_job(job["id"]))
+row = db.get_job(job["id"])
+check("a share that drops after an episode was moved is picked up again",
+      (row["state"], row["error"], len(drops)), ("done", None, 2))
+check("with every file once", sorted(
+    os.path.getsize(os.path.join(lib, x["remote_name"])) for x in rows_of(job)),
+      [1000, 1001, 1002])
+job = season("Cut Show", where=lib, extras=())
+plan = db.episode_plan(job)
+row = plan["episodes"][0]
+row["sending_as"] = row["sending_to"] = name = rip._episode_name(job, rip._settings(), plan, row)
+db.update_job(job["id"], episode_plan=plan)
+os.makedirs(os.path.dirname(os.path.join(lib, name)), exist_ok=True)
+os.replace(row["path"], os.path.join(lib, name))
+rip._send_one(db.get_job(job["id"]))
+check("so is a power cut between the move and writing it down",
+      db.get_job(job["id"])["state"], "done")
+rip._verify = real_verify
+
+old = season("Box Set", where=lib, extras=())
+new = season("Box Set", where=lib, extras=())
+db.update_job(old["id"], state="failed", error="Carried on by job %d." % new["id"])
+plan = db.episode_plan(new)
+plan["episodes"][0]["path"] = db.episode_plan(old)["episodes"][0]["path"]
+db.update_job(new["id"], episode_plan=plan, state="needs_input")
+rip.sweep_incoming()
+check("episodes another job is relying on are not swept",
+      os.path.exists(plan["episodes"][0]["path"]), True)
+db.update_job(new["id"], state="cancelled")
+rip.sweep_incoming()
+check("until it is done with them", os.path.exists(plan["episodes"][0]["path"]), False)
+P.library_mounted = real_mounted
+os.unlink(P.LIBRARY_MOUNT)
+db.set("transfer_mode", "burst")
+
+print("a share that can't say is not a share with nothing there")
+shutil.rmtree(SH.MOCK_SHARE_ROOT, ignore_errors=True)
+job = staged(title="Mine", year=2003, disc_family="dvd")
+rip._send_one(job)
+theirs = db.get_job(job["id"])["remote_name"]
+db.update_job(job["id"], remote_name=None, title="somebody's own copy")
+job = staged(title="Mine", year=2003, disc_family="dvd")
+answers = iter([True, False])
+SH.Transport.reachable, real_reach = (lambda self: next(answers, True)), SH.Transport.reachable
+rip._send_one(job)
+row = db.get_job(job["id"])
+check("no name is claimed", (row["state"], row["remote_name"]), ("transferring", None))
+rip._send_one(db.get_job(job["id"]))
+SH.Transport.reachable = real_reach
+row = db.get_job(job["id"])
+check("and theirs is not replaced", (row["state"], row["remote_name"] != theirs), ("done", True))
+
+print("cancel in the last moment")
+job = staged(title="Late", state="queued", local_path=None)
+late = os.path.join(rip.STAGING, "job-%d" % job["id"])
+
+
+def read_then_cancel(job, s, ev):
+    os.makedirs(late, exist_ok=True)
+    path = shutil.copy(film(), late)
+    db.update_job(job["id"], local_path=path)
+    rip.cancel(job["id"])
+    return path
+
+
+real_rip, rip._rip = rip._rip, read_then_cancel
+real_identify, rip._identify = rip._identify, lambda j, s, c=None: j
+rip._run_job(job)
+rip._rip, rip._identify = real_rip, real_identify
+check("is not undone by the hand-off", db.get_job(job["id"])["state"], "cancelled")
+check("and the card is cleared", os.path.exists(late), False)
+job = staged(title="Later")
+SH.Transport.put, real_put = (lambda self, *a, **k: rip.cancel(job["id"]) and {
+    "ok": False, "error": "NT_STATUS_IO_TIMEOUT", "dropped": True}), SH.Transport.put
+rip._send_one(job)
+SH.Transport.put = real_put
+check("nor by a share that went away",
+      (db.get_job(job["id"])["state"], os.path.exists(job["local_path"])), ("cancelled", False))
+
+print("a film that was whole when the power went is sent")
+job = staged(title="Extras", state="ripping", phase="Extra 1 of 3")
+rip.recover()
+check("not thrown away", (db.get_job(job["id"])["state"], os.path.exists(job["local_path"])),
+      ("transferring", True))
+db.update_job(job["id"], state="cancelled")
 
 print("a failed rip clears the card, unless Retry could still send it")
 job = staged(title="Half", state="ripping", local_path=None)
@@ -352,9 +495,12 @@ if smbd and shutil.which("smbclient") and os.geteuid() == 0:
     os.chmod(_tmp, 0o755)
     os.chmod(lib, 0o777)
     conf = os.path.join(base, "smb.conf")
+    with socket.socket() as probe:
+        probe.bind(("127.0.0.1", 0))
+        port = probe.getsockname()[1]
     with open(conf, "w") as f:
         f.write("""[global]
-smb ports = 14455
+smb ports = %(port)d
 interfaces = lo
 bind interfaces only = yes
 map to guest = Bad User
@@ -366,7 +512,6 @@ state directory = %(b)s/state
 cache directory = %(b)s/cache
 pid directory = %(b)s/pid
 ncalrpc dir = %(b)s/ncalrpc
-log file = %(b)s/log
 [Media]
 path = %(b)s/lib
 guest ok = yes
@@ -376,17 +521,22 @@ path = %(b)s/lib
 guest ok = yes
 read only = no
 veto files = /.*/
-""" % {"b": base})
-    server = subprocess.Popen([smbd, "--foreground", "--no-process-group", "-s", conf],
+""" % {"b": base, "port": port})
+    said = open(os.path.join(base, "said"), "w+")  # noqa: SIM115 -- as long as the server
+    server = subprocess.Popen([smbd, "--foreground", "--no-process-group",
+                               "--debug-stdout", "-s", conf],
                               start_new_session=True,      # it signals its whole group
-                              stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
-    P.MOCK, SH.SMBCLIENT = False, tool("smb", 'exec %s -p 14455 "$@"\n' % shutil.which("smbclient"))
+                              stdout=said, stderr=said)
+    P.MOCK, SH.SMBCLIENT = False, tool("smb", 'exec %s -p %d "$@"\n' % (shutil.which("smbclient"), port))
     try:
         t = SH.Transport({"host": "127.0.0.1", "path": "Media/Films"})
         for _ in range(50):
             if t.reachable() or SH.Transport({"host": "127.0.0.1", "path": "Media"}).reachable():
                 break
             time.sleep(0.2)
+        else:
+            said.seek(0)
+            print("  Samba never answered (exit %s):\n%s" % (server.poll(), said.read()[-3000:]))
         a, b = film(size=200000), film(size=90000)
         files = lambda: sorted(os.path.relpath(os.path.join(d, x), lib)  # noqa: E731
                                for d, _, fs in os.walk(lib) for x in fs)

@@ -18,14 +18,16 @@ starts. A reset also signs out every browser that was signed in before it.
 
 **Wrong passwords can no longer lock you out.** After 1,025 of them in a row, which a
 script gets through in under two hours, every sign-in failed until the box was restarted,
-yours included. Each address now also gets one attempt at a time, so sending guesses
+yours included. Each address now also has its attempts taken one at a time, so sending guesses
 side by side no longer gets round the wait.
 
 **Backups and exported settings carry no secrets.** The file used to hold your Wi-Fi
 keys, email password, tokens, webhook addresses and the key that signs the login cookie.
 None of them go in any more. Restoring onto the same box changes nothing; on a new card
 the restore tells you which ones to type in again. Older backups still restore everything
-they contain. **Delete any old ones you have mailed or uploaded anywhere.**
+they contain. **Delete any old ones you have mailed or uploaded anywhere.** They still hold
+your Wi-Fi keys and passwords; the sign-in key in them stops working with this update,
+which is why **you will be asked to sign in again, once**.
 
 **A disc can't give your NAS orders.** A title or a file name with a `;` in it was read by
 the program that copies to network shares as the end of one command and the start of
@@ -69,9 +71,17 @@ and the service starts faster after an update.
 settings, Home Assistant and `/metrics` share one question to it with a five-second limit.
 
 Also: a failed backup, ISO or music rip no longer leaves its tens of gigabytes on the
-card; pressing Rip as Auto Rip starts no longer starts two jobs; settings backups are
+card; a film is kept if the power goes while its extras are being read; episodes carried
+over to a second attempt at a season are not tidied away while it still needs them; one
+press of the power button waits for the backup that goes with a film as well; pressing Rip as Auto Rip starts no longer starts two jobs; settings backups are
 written whole or not at all, and a damaged one says so; and a scratched data CD can't jam
 the tool that copies it.
+
+**A share's id can't steer root.** The script that mounts your library runs as root and
+used the id in the database as part of a path without checking it was a number.
+
+**A first install works again.** On a box that had never had Riparr the installer stopped
+at "Riparr could not be installed", because one of the files it needs wasn't put in place.
 
 Smaller ones: a token is no longer passed on when a notification or profiling server
 redirects; a folder or naming template with `..` or a command character is refused

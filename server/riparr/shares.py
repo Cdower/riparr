@@ -422,6 +422,15 @@ _GONE = re.compile(r"CONNECTION_(?:DISCONNECTED|RESET|REFUSED|ABORTED)|IO_TIMEOU
                    r"UNEXPECTED_NETWORK_ERROR|BAD_NETWORK_NAME|did not respond")
 
 
+# What a share says about a name that is simply not there.
+_NOT_THERE = re.compile(r"NO_SUCH_FILE|OBJECT_(?:NAME|PATH)_NOT_FOUND|NOT_A_DIRECTORY")
+
+
+class NoAnswer(Exception):
+    """The share could not be asked. Not the same as "there is nothing of that name",
+    and treating it as that is how somebody's file gets overwritten."""
+
+
 def _gone_away(error):
     return bool(_GONE.search(error or ""))
 
@@ -541,6 +550,21 @@ class Transport:
             if m:
                 return int(m.group(1))
         return None
+
+    def taken(self, name):
+        """Is there anything at this name? Raises NoAnswer when the share can't say."""
+        if P.MOCK:
+            if not self.reachable():
+                raise NoAnswer(name)
+            return os.path.exists(_mock_path(self.host, self.share, self._remote(name)))
+        rc, out, err = self._run("ls %s" % _q(self._remote(name)), timeout=45)
+        if rc == 0:
+            return True
+        # An old or unusual server may put "not there" in words of its own, so anything
+        # unrecognised is settled by whether the share answers at all.
+        if _NOT_THERE.search(out + err) or (not _gone_away(out + err) and self.reachable()):
+            return False
+        raise NoAnswer(name)
 
     # One entry of an `ls` listing: name, attribute letters (possibly none), size, then
     # the date, which starts with a weekday. Anchoring on the weekday is what lets a

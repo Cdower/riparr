@@ -154,6 +154,29 @@ dbpy "db.set('movie_share_id', None); db.set('tv_share_id', None); db.set('music
 run
 check "and nothing else was affected" "$(mounted)" "$BEFORE"
 
+echo "an id that is not a number never reaches a path"
+# The attack this stops: a second share whose id climbs out of the library's folder, so
+# that root mounts a stranger's server over its own helpers.
+cp "$RIPARR_DB" "$T/evil.db"
+for f in -wal -shm; do [ -e "$RIPARR_DB$f" ] && cp "$RIPARR_DB$f" "$T/evil.db$f"; done
+"$PY" - "$T/evil.db" <<'PYEOF'
+import sqlite3, sys
+c = sqlite3.connect(sys.argv[1]); c.row_factory = sqlite3.Row
+rows = [dict(r) for r in c.execute("SELECT * FROM shares")]
+c.execute("DROP TABLE shares")
+c.execute("CREATE TABLE shares (%s)" % ",".join(rows[0]))
+rows.append(dict(rows[0], id="x/../../evil", host="203.0.113.5", is_default=0))
+for r in rows:
+    c.execute("INSERT INTO shares VALUES (%s)" % ",".join("?" * len(r)), list(r.values()))
+c.execute("REPLACE INTO settings (key, value) VALUES ('movie_share_id', '\"x/../../evil\"')")
+c.commit()
+PYEOF
+: > "$STATE"
+WHY=$(RIPARR_DB="$T/evil.db" bash "$REPO/tools/mount-library.sh" 2>&1 >/dev/null)
+check "it is refused by name" "$(grep -c 'its id is not a number' <<< "$WHY")" "1"
+check "only the real share is mounted" "$(mounted)" "$BEFORE"
+check "and no folder was made for it" "$([ -e "$T/evil" ] || [ -e "$T/srv/evil" ] || echo none)" "none"
+
 echo "a credential handed to the unit replaces the database's password for the default"
 : > "$STATE"; rm -f "$T/last-cred"
 run

@@ -270,10 +270,13 @@ finish_update() {   # message, the target current had before, the one previous h
         fail "Riparr $new is installed but isn't answering yet. If it doesn't come back, see the journal for riparr."
       fi
       say restarting 0.97 "Riparr $new didn't start; going back to the version before"
+      local broken
+      broken=$(current_target)
       flip_to "$old"
       # Never leave the one that does not start as the version to go back to.
       rm -f "$ROOT/previous"
-      if [ -n "$older" ] && [ "$older" != "$old" ] && [ -d "$ROOT/$older" ]; then
+      if [ -n "$older" ] && [ "$older" != "$old" ] && [ "$older" != "$broken" ] \
+         && [ -d "$ROOT/$older" ]; then
         ln -s "$older" "$ROOT/previous"
       fi
       prune

@@ -175,7 +175,7 @@ is where the answer goes.
 
 One login; sessions are signed cookies (`HttpOnly`, `SameSite=Lax`, `Secure` behind
 TLS) and a password change or reset revokes them all. Wrong passwords cost a growing
-wait, up to five seconds, one attempt at a time per address; there is no lockout, because
+wait, up to five seconds, one attempt at a time per address with a few more waiting their turn; there is no lockout, because
 a stranger could trigger it against the owner. State-changing requests must come from the
 page itself (origin check and a custom header) or carry the bearer token; every response
 carries a self-only Content-Security-Policy and the standard hardening headers; request

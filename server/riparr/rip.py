@@ -496,6 +496,7 @@ def _chain_backup(job, s):
         beside=job["id"], disc_family=family, confirmed=1,
         manual=row.get("manual") or 0, disc_bytes=row.get("disc_bytes") or 0,
         bytes_total=row.get("disc_bytes") or 0)
+    power.commit_child(job["id"], bid)
     log.info("Job %d: keeping the disc in for its backup, job %d.", job["id"], bid)
     _wake.set()
     return True
@@ -708,7 +709,7 @@ def cancel(job_id):
     _dropped.pop(job_id, None)
     db.update_job(job_id, state="cancelled", phase=None,
                   finished_at=int(time.time()), error="Cancelled")
-    if not ev:
+    if not ev or _cancel.get(job_id) is not ev:
         # A worker that has the job clears up after itself, once its tool has stopped
         # writing. Doing it here as well pulled the folder out from under it.
         _cleanup_staging(job)
@@ -3343,7 +3344,7 @@ def _file_film_extras(job, s, transport, name, kind="movie"):
         return
     root = _library_root(kind)
     for x in extras:
-        rel = _free_extra_name(transport, "%s/%s/%s.mkv" % (
+        rel = _free_extra_name(job, transport, "%s/%s/%s.mkv" % (
             film_dir, EXTRAS_FOLDER, sanitise(x.get("name") or "Extra")))
         try:
             if _in_library(x["path"], kind):
@@ -3921,7 +3922,16 @@ def _started_sending(job, name):
     return bool(name) and (db.get_job(job["id"]) or {}).get("remote_name") == name
 
 
-def _avoid_clobbering(transport, name, job, s):
+def _taken(job, transport, name):
+    """Is something already at this name? Waits for a share that can't say: recording the
+    name on the strength of no answer made whatever was there look like this job's own."""
+    try:
+        return transport.taken(name)
+    except SH.NoAnswer:
+        _come_back_later(job, job.get("title") or "A disc", "rip", "safe")
+
+
+def _avoid_clobbering(transport, name, job, s, started=None):
     """Never overwrite somebody else's copy of the film. Returns (name, warning).
 
     The destination is built from the *title*, so the DVD and the Blu-ray of the same
@@ -3934,18 +3944,20 @@ def _avoid_clobbering(transport, name, job, s):
     is what Re-rip is for. Anything else gets a source tag on the end -- Plex and
     Jellyfin both read several files in one movie folder as versions of the same film,
     so the two copies sit side by side and the user picks.
+
+    `started` says whether this job had already begun writing to `name`. A season says so
+    itself, because there the job's recorded name is only the last episode's.
     """
-    try:
-        if transport.size(name) is None:
-            return name, None                      # nothing there; nothing to protect
-    except Exception:
-        return name, None                          # cannot ask: proceed as before
+    if not _taken(job, transport, name):
+        return name, None                          # nothing there; nothing to protect
+    if started is None:
+        started = _started_sending(job, name)
 
     prior = db.job_for_remote_name(name)
     mine = job.get("fingerprint") or ""
     if prior and (prior.get("fingerprint") or "") == mine and mine:
         return name, None                          # the same disc, ripped again
-    if not prior and _started_sending(job, name):
+    if not prior and started:
         return name, None                          # this job's own, from before
 
     tag = SOURCE_TAG.get(job.get("disc_family") or "")
@@ -4087,6 +4099,13 @@ def _transfer_season(job, s, base, cancel_ev):
             raise Deferred()
         local = row.get("path")
         direct = _in_library(local, "tv")
+        # Where an earlier attempt at this same episode was putting it. Kept on the row,
+        # because the job has one recorded name and two extras can be called the same.
+        claimed = row.get("sending_to")
+        if direct and claimed and local and not os.path.exists(local) and os.path.exists(
+                os.path.join(root, claimed)):
+            # Moved into place, and the power went before that was written down.
+            row["path"] = local = os.path.join(root, claimed)
         if not local or not os.path.exists(local):
             _wait_for_mount(job, local, job.get("title") or "A season", cancel_ev)
             raise RipFailed("%s went missing from the card before it could be sent."
@@ -4098,21 +4117,25 @@ def _transfer_season(job, s, base, cancel_ev):
             # questions below.
             _wait_for_share(job, transport, job.get("title") or "A season", cancel_ev,
                             what="episodes")
-        # Settled before the name is recorded, because a name this job has recorded is
-        # taken to be its own.
-        if row.get("extra") and not _started_sending(job, name):
-            name = _free_extra_name(transport, name)
-        if not direct:
-            name, warning = _avoid_clobbering(transport, name, job, s)
-            if warning:
-                log.warning("Job %d: %s", job["id"], warning)
+        if claimed and row.get("sending_as") == name:
+            name = claimed
+        else:
+            row["sending_as"] = name
+            if row.get("extra"):
+                name = _free_extra_name(job, transport, name)
+            if not direct:
+                name, warning = _avoid_clobbering(transport, name, job, s, started=False)
+                if warning:
+                    log.warning("Job %d: %s", job["id"], warning)
+            row["sending_to"] = name
 
         db.stage_start(job["id"], "upload")
         db.update_job(job["id"], state="transferring", phase=where,
                       bytes_sent=0, bytes_total=os.path.getsize(local),
-                      dest_path=transport.describe(name), remote_name=name)
+                      dest_path=transport.describe(name), remote_name=name,
+                      episode_plan=plan)
 
-        if direct:
+        if direct and local != os.path.join(root, name):
             # Already on the share -- MakeMKV wrote it there. A rename inside one
             # filesystem, not a re-upload. `_place_directly` is not reused here because
             # it tidies the whole job directory afterwards, which on a season disc
@@ -4123,11 +4146,13 @@ def _transfer_season(job, s, base, cancel_ev):
                 os.replace(local, dest)
             except OSError:
                 shutil.move(local, dest)
-            row["path"] = dest
-            local = dest
+            row["path"] = local = dest
+            # Now, not once it has been checked: a share that drops during the check, or
+            # a restart, would otherwise come back to look for a file that has moved.
+            db.update_job(job["id"], episode_plan=plan)
             log.info("Job %d: %s filed directly (%s)", job["id"],
                      episode_label(row), dest)
-        else:
+        elif not direct:
             total = os.path.getsize(local)
             started = time.time()
 
@@ -4155,6 +4180,8 @@ def _transfer_season(job, s, base, cancel_ev):
         row["state"] = "done"
         row["remote_name"] = name
         row["dest"] = transport.describe(name)
+        row.pop("sending_to", None)
+        row.pop("sending_as", None)
         db.update_job(job["id"], episode_plan=plan)
         log.info("Job %d: %s is in the library (%s)", job["id"],
                  episode_label(row), name)
@@ -4168,7 +4195,7 @@ def _transfer_season(job, s, base, cancel_ev):
     return transport, _season_folder(job, s, plan, rows), base
 
 
-def _free_extra_name(transport, name):
+def _free_extra_name(job, transport, name):
     """`name`, or `name (2)`, `(3)`... -- whichever is not taken.
 
     Every season of a show shares one Featurettes folder, and extras are named by hand
@@ -4179,11 +4206,8 @@ def _free_extra_name(transport, name):
     stem, ext = os.path.splitext(name)
     candidate, n = name, 1
     while True:
-        try:
-            if transport.size(candidate) is None:
-                return candidate
-        except Exception:
-            return candidate                 # cannot ask: proceed as before
+        if not _taken(job, transport, candidate):
+            return candidate
         n += 1
         candidate = "%s (%d)%s" % (stem, n, ext)
 
@@ -4740,6 +4764,9 @@ def _share_dropped(job, transport, title, result, what="rip"):
     """
     if not result.get("dropped") and transport.reachable():
         return
+    ev = _cancel.get(job["id"])
+    if ev and ev.is_set():
+        raise Cancelled()                # asking a dead share takes a while
     n = _dropped[job["id"]] = _dropped.get(job["id"], 0) + 1
     if n > DROPS_ALLOWED:
         _dropped.pop(job["id"], None)
@@ -4822,7 +4849,7 @@ def _transfer_backup(job, s, local_dir, cancel_ev):
 
     _wait_for_share(job, transport, title, cancel_ev)
     name, warning, _replace = _backup_destination(
-        base, job, lambda n: transport.size(n) is not None)
+        base, job, lambda n: _taken(job, transport, n))
     if warning:
         log.warning("Job %d: %s", job["id"], warning)
         db.update_job(job["id"],
@@ -5399,7 +5426,7 @@ def _transfer_music(job, s, local_dir, cancel_ev):
 
     _wait_for_share(job, transport, title, cancel_ev)
     name, warning = _music_destination(base, job, files,
-                                       lambda n: transport.size(n) is not None)
+                                       lambda n: _taken(job, transport, n))
     if warning:
         log.warning("Job %d: %s", job["id"], warning)
         db.update_job(job["id"], warning=" ".join(w for w in (
@@ -5605,6 +5632,28 @@ def _park(job_id, why):
                   phase="Waiting to send to your library")
 
 
+def _hand_to_sender(job_id):
+    """The disc has been read and the sender has the rest -- unless it was cancelled in
+    the moment before, which a plain write here would have undone."""
+    if not db.advance_job(job_id, state="transferring", bytes_sent=0,
+                          phase="Waiting to send to your library"):
+        raise Cancelled()
+
+
+def _clear_if_cancelled(job_id, cancel_ev):
+    """The last thing a worker does with a job. cancel() leaves the files to whichever
+    worker has it, and a cancel can land after that worker last looked."""
+    if not cancel_ev.is_set():
+        return
+    try:
+        if (db.get_job(job_id) or {}).get("state") == "cancelled":
+            _share_away.pop(job_id, None)
+            _dropped.pop(job_id, None)
+            _cleanup_staging({"id": job_id})
+    except Exception:
+        log.exception("Job %d: couldn't clear up after a cancel", job_id)
+
+
 def _insist(fn, *a, **k):
     """Make a database write that has to happen, for as long as that takes.
 
@@ -5669,9 +5718,10 @@ def _run_job(job):
         # hand-off to the sender a film gets when it is staged on the card.
         if job.get("output") in (MU.MUSIC, MU.FILES):
             local_dir = _rip_music(job, s, cancel_ev)
+            if cancel_ev.is_set():
+                raise Cancelled()
             if not _in_library(local_dir, "music"):
-                db.update_job(job["id"], state="transferring", bytes_sent=0,
-                              phase="Waiting to send to your library")
+                _hand_to_sender(job["id"])
                 LED.announce("done")
                 P.eject()
                 notify.send("ripped", title=job.get("title") or "A CD",
@@ -5691,6 +5741,8 @@ def _run_job(job):
         # moment mid-job where the tray is free.
         if job.get("kind") == "tv" and job.get("_plan"):
             base = _rip_season(job, s, cancel_ev)
+            if cancel_ev.is_set():
+                raise Cancelled()
             _give_back(job, s)
             if job["_plan"].get("hold"):
                 _hold_after_rip(job)
@@ -5707,6 +5759,8 @@ def _run_job(job):
         backup = job.get("output") == BACKUP
         local_path = (_rip_data if job.get("output") == ISO
                       else _rip_backup if backup else _rip)(job, s, cancel_ev)
+        if cancel_ev.is_set():
+            raise Cancelled()
 
         # The disc has been read. In cache mode everything left to do happens from the
         # card, so the tray opens *now* rather than twenty minutes from now -- the user
@@ -5716,8 +5770,7 @@ def _run_job(job):
         # Direct mode gets no such moment: the film is being written to the library as
         # it is read, so there is nothing to hand off and `_finish` ejects as before.
         if not _in_library(local_path, job.get("kind") or "movie"):
-            db.update_job(job["id"], state="transferring", bytes_sent=0,
-                          phase="Waiting to send to your library")
+            _hand_to_sender(job["id"])
             kept = _give_back(job, s)
             log.info("Job %d: disc read%s; sending in the background.", job["id"],
                      "" if kept else " and ejected")
@@ -5773,6 +5826,7 @@ def _run_job(job):
     finally:
         _worker_jobs.discard(job_id)
         _cancel.pop(job_id, None)
+        _clear_if_cancelled(job_id, cancel_ev)
 
 
 # ─────────────────────────────── boot recovery ───────────────────────────────
@@ -5786,7 +5840,12 @@ def recover():
     """
     for job in db.list_jobs(states=db.INTERRUPTIBLE, limit=50):
         local = job.get("local_path")
-        if (job["state"] in ("transferring", "verifying") and local
+        # A film, an ISO or a backup records where it is once it is whole, so one that was
+        # still "ripping" was on its extras: it is sent, without the ones not read yet.
+        read_through = (job["state"] == "ripping" and _whole(job)
+                        and job.get("output") not in (MU.MUSIC, MU.FILES)
+                        and not season_rows(db.episode_plan(job)))
+        if ((job["state"] in ("transferring", "verifying") or read_through) and local
                 and (os.path.exists(local) or _mount_away(local))):
             log.info("Job %d was interrupted mid-transfer; the sender will pick it up.",
                      job["id"])
@@ -6105,9 +6164,8 @@ def _send_one(job):
         # Back to how the sender found it -- `transferring`, nothing sent -- which is what
         # `_next_to_send` picks up once its minute is over. The phase says why it waits.
         _insist(db.stage_end, job["id"])
-        if (db.get_job(job["id"]) or {}).get("state") not in db.FINAL_STATES:
-            _insist(db.update_job, job["id"], state="transferring", bytes_sent=0,
-                    bytes_verified=0, eta_seconds=None)
+        _insist(db.advance_job, job["id"], state="transferring", bytes_sent=0,
+                bytes_verified=0, eta_seconds=None)
     except Cancelled:
         log.info("Job %d cancelled while sending.", job["id"])
         _insist(db.stage_end, job["id"])
@@ -6127,6 +6185,7 @@ def _send_one(job):
             _failed(job["id"], "Something went wrong: %s" % e)
     finally:
         _cancel.pop(job["id"], None)
+        _clear_if_cancelled(job["id"], cancel_ev)
 
 
 def sweep_incoming():
@@ -6145,6 +6204,10 @@ def sweep_incoming():
     waiting for the disc to go back in, and never anything in flight.
     """
     removed = 0
+    # Episodes some job still has to file. A season carried on by another job leaves the
+    # episodes it had read in its own folder, and the one that took over points at them.
+    needed = [x["path"] for plan in db.open_episode_plans() for x in season_rows(plan)
+              if x.get("state") == "ripped" and x.get("path")]
     for kind in db.KINDS:
         base = os.path.join(_library_root(kind), ".riparr-incoming")
         try:
@@ -6167,6 +6230,8 @@ def sweep_incoming():
                 if _whole(job) and _under(job["local_path"], os.path.join(base, name)):
                     continue                 # a finished rip that Retry can still file
             path = os.path.join(base, name)
+            if any(_under(x, path) and os.path.exists(x) for x in needed):
+                continue
             shutil.rmtree(path, ignore_errors=True)
             if not os.path.exists(path):
                 removed += 1

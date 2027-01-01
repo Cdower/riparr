@@ -5103,6 +5103,12 @@ function wireContent(section, sub) {
         setTimeout(poll, 2000);
         return;
       }
+      if (missed) {                      // it is back, so give the page back
+        missed = 0;
+        hideWaiting();
+        $("#gate").classList.add("hidden");
+        $("#shell").classList.remove("hidden");
+      }
       if (!st || (st.at || 0) < since) { setTimeout(poll, 2000); return; }
       if (st.phase === "done") {
         showWaiting("Updated. Riparr is restarting\u2026");
@@ -5120,17 +5126,6 @@ function wireContent(section, sub) {
     };
     setTimeout(poll, 1500);
   };
-
-  const imp = $("#import-btn");
-  if (imp) {
-    imp.onclick = () => $("#import-file").click();
-    $("#import-file").onchange = async (e) => {
-      const f = e.target.files[0];
-      if (!f) return;
-      await api.post("/api/config/import", JSON.parse(await f.text()));
-      toast("Settings imported", "ok"); route();
-    };
-  }
 
   /* The destination path preview. "Share" and "folder" only mean anything together,
      and seeing the whole thing is how somebody notices they have typed the share name

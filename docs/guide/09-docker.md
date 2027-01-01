@@ -118,6 +118,12 @@ those are ripped to the staging folder first and copied over when they finish.
 The container has to *start* as root, because installing MakeMKV needs it. The web
 interface and everything that touches a disc run as `PUID`. Don't use `--user`.
 
+## Behind a reverse proxy
+
+Set `FORWARDED_ALLOW_IPS` to the proxy container's address. Riparr makes each address
+wait after a wrong password, and without this every visitor has the proxy's address, so
+somebody guessing makes you wait too.
+
 ## It doesn't need `--privileged`
 
 The two devices are enough. Riparr works out which group owns them and joins it, disc

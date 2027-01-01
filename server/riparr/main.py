@@ -161,6 +161,11 @@ def _check_password_reset():
 @app.on_event("startup")
 def _startup():
     db.init()
+    if not db.get("session_secret_rotated"):
+        # Backups used to carry the key that signs the sign-in cookie, and anybody
+        # holding one could sign themselves in. So it is changed, once.
+        _rotate_secret()
+        db.set("session_secret_rotated", True)
     _secret()
     SY.init()
     _check_password_reset()
@@ -237,11 +242,14 @@ _login_fails = 0            # consecutive failures across the box; reset on any 
 _LOGIN_DELAY_CAP = 5.0      # seconds; the longest anyone ever waits
 _LOGIN_ALERT_AT = 5         # failures before it becomes a logged security event
 # One attempt at a time from any one address, so a guessing run cannot get round the wait
-# by sending its guesses side by side. Per address, never box-wide: a limit a stranger
-# could fill for everybody would be the lockout this design refuses to have. The ceiling
-# only bounds memory; waiting costs no thread (see _login_attempt).
+# by sending its guesses side by side. The next few wait their turn rather than being
+# refused: behind a reverse proxy everybody is one address, and the owner has to get in
+# past whoever else is trying. Per address, never box-wide: a limit a stranger could fill
+# for everybody would be the lockout this design refuses to have. The ceilings only bound
+# memory; waiting costs no thread (see _login_attempt).
 _LOGIN_WAITING_MAX = 256
-_login_waiting = set()
+_LOGIN_QUEUE_MAX = 6
+_login_waiting = {}         # address -> [lock, how many hold or want it]
 
 
 def _login_delay():
@@ -274,16 +282,21 @@ async def _login_attempt(request):
     threads is every request on the box waiting for somebody else's guesses.
     """
     who = _login_address(request)
-    if who in _login_waiting or len(_login_waiting) >= _LOGIN_WAITING_MAX:
+    place = _login_waiting.get(who)
+    if place[1] >= _LOGIN_QUEUE_MAX if place else len(_login_waiting) >= _LOGIN_WAITING_MAX:
         raise HTTPException(status_code=429, headers={"Retry-After": "5"},
                             detail="Another sign-in is still being checked. Try again "
                                    "in a few seconds.")
-    _login_waiting.add(who)
+    place = _login_waiting.setdefault(who, [asyncio.Lock(), 0])
+    place[1] += 1
     try:
-        await asyncio.sleep(_login_delay())
-        yield
+        async with place[0]:
+            await asyncio.sleep(_login_delay())
+            yield
     finally:
-        _login_waiting.discard(who)
+        place[1] -= 1
+        if not place[1]:
+            _login_waiting.pop(who, None)
 
 
 def _login_failed(username):
